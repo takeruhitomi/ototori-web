@@ -77,7 +77,9 @@ class PdfOmrEngine(private val models: ModelStore, private val vocabulary: Symbo
         // 3: token positions (snapped barlines/noteheads, staff lines per bar).
         // 4: a note head snaps to the found head nearest the decoder's x and
         // right of the previous chord's head.
-        const val LAYOUT_VERSION = 4
+        // 5: bar-level monotone DP notehead placement, suspicious/final barline
+        // refinement, beat-interpolated unsnapped placement and chord alignment.
+        const val LAYOUT_VERSION = 5
 
         fun analyzeLayout(gray: ByteArray, width: Int, height: Int, staves: List<LayoutStaff>,
                           tokens: List<List<PlacedToken>>? = null): PageLayoutResult {

@@ -37,8 +37,10 @@ const isMobile = isIOS || /Android|Mobile/i.test(nav.userAgent || '');
  * 3: token positions (snapped barlines/noteheads, staff lines per bar).
  * 4: a note head snaps to the found head nearest the decoder's x and right
  *    of the previous chord's head.
+ * 5: bar-level monotone DP notehead placement, suspicious/final barline
+ *    refinement, beat-interpolated unsnapped placement and chord alignment.
  */
-export const LAYOUT_VERSION = 4;
+export const LAYOUT_VERSION = 5;
 
 let ort = null;
 // {seg: {key, name, session, ep}, enc: {...}, dec, pool, info}

@@ -1,6 +1,7 @@
 package jp.choiromr.mobile.omr
 
 import java.io.File
+import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -108,6 +109,112 @@ class SymbolPlacementTest {
             listOf(PlacedToken("clef_G2", ".", 60.0), PlacedToken("note_4", "D5", 300.0)))
         assertFalse(places[1]!!.snapped)
         assertTrue(places[1]!!.confidence < 0.5)
+    }
+
+    @Test fun backwardJumpingAttentionSnapsToTrueHead() {
+        // Two G4 heads at 300 and 380; the second attention jumps back before
+        // the first note. Layout v4 clamped it to previous + 0.6 sp instead of
+        // reaching the printed head.
+        val m = ByteArray(width * height)
+        staff(m, 100.0)
+        head(m, 300.0, 100.0 + 3 * sp)
+        head(m, 380.0, 100.0 + 3 * sp)
+        val lines = (0..4).map { 100.0 + it * sp }
+        val places = SymbolPlacement.place(m, width, height, lines, 50, 850, listOf(
+            PlacedToken("clef_G2", ".", 60.0),
+            PlacedToken("note_4", "G4", 300.0),
+            PlacedToken("note_4", "G4", 280.0)))
+        val first = places[1]!!
+        val second = places[2]!!
+        assertTrue("first $first", first.snapped)
+        assertEquals(300.0, first.x, 2.0)
+        assertTrue("second $second", second.snapped)
+        assertEquals(380.0, second.x, 2.0)
+        assertTrue(second.x - first.x >= 1.15 * sp - 0.01)
+        assertTrue(abs(second.x - (first.x + 0.6 * sp)) > 2.0)
+    }
+
+    @Test fun unsnappedNoteBetweenSnappedNotesIsPlacedByBeatWithoutOverlap() {
+        // G4 heads at 300 and 340, a missing-pitch/absent C3 between them.
+        val m = ByteArray(width * height)
+        staff(m, 100.0)
+        head(m, 300.0, 100.0 + 3 * sp)
+        head(m, 340.0, 100.0 + 3 * sp)
+        val lines = (0..4).map { 100.0 + it * sp }
+        val places = SymbolPlacement.place(m, width, height, lines, 50, 850, listOf(
+            PlacedToken("clef_G2", ".", 60.0),
+            PlacedToken("note_4", "G4", 300.0),
+            PlacedToken("note_4", "C3", 330.0),
+            PlacedToken("note_4", "G4", 340.0)))
+        val left = places[1]!!
+        val mid = places[2]!!
+        val right = places[3]!!
+        assertTrue("left $left", left.snapped)
+        assertTrue("right $right", right.snapped)
+        assertFalse("mid $mid", mid.snapped)
+        assertEquals(320.0, mid.x, 2.0)
+        assertTrue(mid.x - left.x >= 1.15 * sp - 0.01)
+        assertTrue(right.x - mid.x >= 1.15 * sp - 0.01)
+    }
+
+    @Test fun beamBaselineDoesNotRejectRealHeadInNarrowSpace() {
+        // A thick beam segment sits over the narrow window around the head;
+        // the full-bar background median must not halve the head's confidence.
+        val m = ByteArray(width * height)
+        staff(m, 100.0)
+        head(m, 300.0, 100.0 + 3 * sp)
+        for (y in 134..138) for (x in 270 until 331) m[y * width + x] = 1
+        val lines = (0..4).map { 100.0 + it * sp }
+        val places = SymbolPlacement.place(m, width, height, lines, 50, 850,
+            listOf(PlacedToken("clef_G2", ".", 60.0), PlacedToken("note_4", "G4", 300.0)))
+        val g4 = places[1]!!
+        assertTrue("G4 $g4", g4.snapped)
+        assertEquals(300.0, g4.x, 2.0)
+        assertTrue("confidence ${g4.confidence}", g4.confidence >= 0.8)
+    }
+
+    @Test fun chordKeepsHeadsAlignedIncludingWrongPitchMember() {
+        // G4 + B4 heads at 300; G5 is a wrong-pitch chord member with no head.
+        val m = ByteArray(width * height)
+        staff(m, 100.0)
+        head(m, 300.0, 100.0 + 3 * sp)  // G4
+        head(m, 300.0, 100.0 + 2 * sp)  // B4
+        val lines = (0..4).map { 100.0 + it * sp }
+        val places = SymbolPlacement.place(m, width, height, lines, 50, 850, listOf(
+            PlacedToken("clef_G2", ".", 60.0),
+            PlacedToken("note_4", "G4", 300.0), PlacedToken("chord", ".", null),
+            PlacedToken("note_4", "G5", 300.0), PlacedToken("chord", ".", null),
+            PlacedToken("note_4", "B4", 300.0)))
+        val g4 = places[1]!!
+        val wrong = places[3]!!
+        val b4 = places[5]!!
+        assertTrue("G4 $g4", g4.snapped)
+        assertTrue("B4 $b4", b4.snapped)
+        assertFalse("wrong $wrong", wrong.snapped)
+        assertTrue("wrong conf ${wrong.confidence}", wrong.confidence < 0.5)
+        assertEquals(300.0, g4.x, 2.0)
+        assertEquals(300.0, b4.x, 2.0)
+        assertEquals(g4.x, wrong.x, 0.01)
+        assertEquals(94.0, wrong.y!!, 2.0)  // G5 height: 148 - 9 * sp / 2
+    }
+
+    @Test fun finalBarlineHitOnStemPrefersRightEdge() {
+        // A stem-like vertical line at 700 near the attention; the printed
+        // final barline stands at the staff's right edge (~846).
+        val m = ByteArray(width * height)
+        staff(m, 100.0)
+        head(m, 300.0, 100.0 + 3 * sp)
+        vertical(m, 700, 100, 148)
+        vertical(m, 846, 100, 148)
+        val lines = (0..4).map { 100.0 + it * sp }
+        val places = SymbolPlacement.place(m, width, height, lines, 50, 850, listOf(
+            PlacedToken("clef_G2", ".", 60.0),
+            PlacedToken("note_4", "G4", 300.0),
+            PlacedToken("barline", ".", 690.0)))
+        val last = places[2]!!
+        assertTrue("final $last", last.snapped)
+        assertEquals(846.5, last.x, 2.0)
+        assertTrue(last.x > 800.0)
     }
 
     /**

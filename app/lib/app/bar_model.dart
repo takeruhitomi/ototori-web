@@ -121,8 +121,8 @@ class BarView {
   double? xOf(int s, int e) => (_moved[s] ??= _outOfOrder(s))[e] ?? eventX(score.event(s, measure, e));
 
   /// Events whose recognized x breaks the order of the beats: a head snapped
-  /// to its neighbour (two notes on one head) or to an earlier note. Older
-  /// recognitions (layout version < 4) have these. The longest run of
+  /// to its neighbour (two notes on one head), to an earlier note, or an old
+  /// 0.6-space overlap clamp from layout version < 5. The longest run of
   /// left-to-right positions is kept; the others are placed by their beat
   /// between the kept neighbours. Returns event index -> estimated x.
   Map<int, double> _outOfOrder(int s) {
@@ -142,12 +142,14 @@ class BarView {
     }
     final onsets = byOnset.keys.toList()..sort();
     if (onsets.length < 2) return const {};
-    // Longest chain with x increasing by at least 4 px (1920-px page frame).
+    // Longest chain with x increasing by at least 0.95 staff spaces (1920-px
+    // page frame): repairs old 0.6-sp clamps while keeping close v5 notes.
     final n = onsets.length;
     final best = List.filled(n, 1), back = List.filled(n, -1);
     for (var i = 0; i < n; i++) {
       for (var j = 0; j < i; j++) {
-        if (byOnset[onsets[i]]! - byOnset[onsets[j]]! >= 4 && best[j] + 1 > best[i]) { best[i] = best[j] + 1; back[i] = j; }
+        final minStep = math.max(4.0, lines.half(byOnset[onsets[j]]!) * 2.0 * 0.95);
+        if (byOnset[onsets[i]]! - byOnset[onsets[j]]! >= minStep && best[j] + 1 > best[i]) { best[i] = best[j] + 1; back[i] = j; }
       }
     }
     var end = 0;

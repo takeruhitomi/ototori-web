@@ -55,4 +55,17 @@ void main() {
     final marks = noteMarks(s, layout)[1]!;
     expect([for (final m in marks) (m.center.dx * 1920).round()], [250, 330, 420, 510]);
   });
+
+  test('0.6-space overlap clamps from older layout versions are separated by beat', () {
+    // Staff spacing is 10 px (lines 100..140), so 0.6 sp = 6 px: beat 3 was
+    // clamped onto beat 2's head by layout version 4.
+    final s = score([note('0', 64, 250), note('1', 64, 330), note('2', 64, 336), note('3', 64, 510)]);
+    expect(xs(s), [250, 330, 420, 510]);
+  });
+
+  test('genuine close notes at least 1.15 spaces apart are kept', () {
+    // 11.5 px = 1.15 sp at this staff spacing; layout version 5 keeps them.
+    final s = score([note('0', 64, 250), note('1', 64, 330), note('2', 64, 341.5), note('3', 64, 510)]);
+    expect(xs(s), [250, 330, 341.5, 510]);
+  });
 }
