@@ -289,17 +289,68 @@ function otsuThreshold(src) {
 /**
  * StaffCanvas.inkMask: binary ink mask (1 = ink) after background
  * flattening and Otsu, as the browser version's `systems.ink_mask`.
+ * The large Gaussian background is computed on a 4x block-averaged image
+ * and bilinearly upsampled; flattening and thresholding stay exact.
  */
 function inkMask(gray, width, height) {
+  const factor = 4;
+  const dw = Math.ceil(width / factor), dh = Math.ceil(height / factor);
+  const small = new Uint8Array(dw * dh);
+  for (let sy = 0; sy < dh; sy++) {
+    const y0 = sy * factor, y1 = Math.min(height, y0 + factor);
+    for (let sx = 0; sx < dw; sx++) {
+      const x0 = sx * factor, x1 = Math.min(width, x0 + factor);
+      let sum = 0, count = 0;
+      for (let y = y0; y < y1; y++) {
+        let idx = y * width + x0;
+        for (let x = x0; x < x1; x++) sum += gray[idx++];
+        count += x1 - x0;
+      }
+      small[sy * dw + sx] = Math.round(sum / count);
+    }
+  }
   const k = Math.max(31, Math.trunc(Math.min(width, height) / 20) | 1);
-  const background = gaussianBlur8u(gray, width, height, k / 3);
+  const bgSmall = gaussianBlur8u(small, dw, dh, (k / 3) / factor);
+
+  const ix0 = new Int32Array(width), ix1 = new Int32Array(width), fxs = new Float32Array(width);
+  for (let x = 0; x < width; x++) {
+    let u = (x + 0.5) / factor - 0.5;
+    if (u < 0) u = 0;
+    if (u > dw - 1) u = dw - 1;
+    const i0 = Math.floor(u);
+    ix0[x] = i0;
+    ix1[x] = Math.min(dw - 1, i0 + 1);
+    fxs[x] = u - i0;
+  }
+  const lowUp = new Float32Array(width * dh);
+  for (let sy = 0; sy < dh; sy++) {
+    const rb = sy * dw, ob = sy * width;
+    for (let x = 0; x < width; x++) {
+      const a = bgSmall[rb + ix0[x]], b = bgSmall[rb + ix1[x]];
+      lowUp[ob + x] = a + (b - a) * fxs[x];
+    }
+  }
+
   const flat = new Uint8Array(width * height);
-  for (let i = 0; i < flat.length; i++) {
-    // Core.divide(src32f, max(bg32f, 1), ratio, 255) in float, then
-    // convertTo(CV_8U, 1, -0.5): numpy truncation emulated by OpenCV rounding.
-    const ratio = Math.fround(gray[i] * 255 / Math.max(background[i], 1));
-    const v = rint(Math.fround(ratio - 0.5));
-    flat[i] = v < 0 ? 0 : v > 255 ? 255 : v;
+  for (let y = 0; y < height; y++) {
+    let v = (y + 0.5) / factor - 0.5;
+    if (v < 0) v = 0;
+    if (v > dh - 1) v = dh - 1;
+    const i0 = Math.floor(v);
+    const i1 = Math.min(dh - 1, i0 + 1);
+    const wy = v - i0;
+    const r0 = i0 * width, r1 = i1 * width;
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const a = lowUp[r0 + x], b = lowUp[r1 + x];
+      const bg = a + (b - a) * wy;
+      const i = row + x;
+      // Core.divide(src32f, max(bg32f, 1), ratio, 255) in float, then
+      // convertTo(CV_8U, 1, -0.5): numpy truncation emulated by OpenCV rounding.
+      const ratio = Math.fround(gray[i] * 255 / Math.max(bg, 1));
+      const val = rint(Math.fround(ratio - 0.5));
+      flat[i] = val < 0 ? 0 : val > 255 ? 255 : val;
+    }
   }
   const t = otsuThreshold(flat);
   const mask = new Uint8Array(width * height);

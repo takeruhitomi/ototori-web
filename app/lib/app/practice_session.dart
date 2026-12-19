@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import '../chord_timeline.dart';
 import '../just_intonation.dart';
 import '../playback_timeline.dart';
 import '../playback_transport.dart';
@@ -98,6 +99,7 @@ class PracticeSession extends ChangeNotifier {
       _plan = PlaybackTimelineBuilder().build(s.data);
       _planScore = s; _planRevision = s.revision; _repeatKey = key;
       _tuning = JustIntonationPlan.build(_plan!.notes); _tunedFor = null;
+      _chords = ChordTimeline.build(_plan!.notes);
     }
     if (_plan != null && _tunedFor != justIntonation) {
       _tuning?.applyTo(_plan!.notes, on: justIntonation); _tunedFor = justIntonation;
@@ -107,9 +109,14 @@ class PracticeSession extends ChangeNotifier {
 
   JustIntonationPlan? _tuning;
   bool? _tunedFor;
+  ChordTimeline? _chords;
 
-  /// Chord name (C, Am…) at [beat]; null where no complete triad sounds.
-  String? chordLabelAt(double beat) { plan; return _tuning?.chordAt(beat)?.label; }
+  /// Chord name at [beat] (tonal's best reading of the sung parts: C, Am,
+  /// D7/F♯, Csus4…); null where the notes have no name.
+  String? chordLabelAt(double beat) { plan; return _chords?.labelAt(beat); }
+
+  /// A complete major/minor triad sounds at [beat], so just intonation tunes it.
+  bool tunedTriadAt(double beat) { plan; return _tuning?.chordAt(beat) != null; }
 
   void setJustIntonation(bool value) {
     justIntonation = value;

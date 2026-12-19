@@ -46,7 +46,7 @@ class _PlayerBarState extends State<PlayerBar> {
               Text(' ループ中', style: text.labelMedium!.copyWith(color: c.attention)),
             ],
             const Spacer(),
-            if (!narrow) _ChordLabel(label: s.chordLabelAt(value), tuned: s.justIntonation),
+            if (!narrow) _ChordLabel(label: s.chordLabelAt(value), tuned: s.justIntonation && s.tunedTriadAt(value)),
             _JustButton(session: s, compact: narrow),
             _TempoButton(session: s),
             _ToggleIcon(icon: const MetronomeIcon(), label: s.metronome ? 'メトロノームを止める' : 'メトロノームを鳴らす',
@@ -112,7 +112,8 @@ class _ToggleIcon extends StatelessWidget {
   }
 }
 
-/// Chord under the playhead (complete major/minor triads of the sung parts).
+/// Chord under the playhead (tonal's best name for the sung parts). Tinted
+/// where just intonation is tuning it (complete major/minor triads only).
 class _ChordLabel extends StatelessWidget {
   const _ChordLabel({required this.label, required this.tuned});
   final String? label;
@@ -122,8 +123,8 @@ class _ChordLabel extends StatelessWidget {
     final c = OtotoriColors.of(context);
     final text = Theme.of(context).textTheme;
     return Semantics(label: label == null ? '和音なし' : '和音 $label', child: ConstrainedBox(
-      constraints: const BoxConstraints(minWidth: 44),
-      child: Text(label ?? '—', textAlign: TextAlign.center,
+      constraints: const BoxConstraints(minWidth: 44, maxWidth: 140),
+      child: Text(label ?? '—', textAlign: TextAlign.center, maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis,
         style: text.titleSmall!.copyWith(color: label != null && tuned ? c.tint : c.secondaryLabel,
           fontWeight: label != null ? FontWeight.w700 : FontWeight.w400))));
   }
