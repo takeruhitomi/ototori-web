@@ -85,6 +85,7 @@ const handlers = {
       return storage.cleanupOrphans();
     }),
     pick: guarded('open', '楽譜を開けません', () => files.pickScoreJson()),
+    pickMusicXml: guarded('open', 'MusicXMLを開けません', () => files.pickMusicXml()),
     save: guarded('save', '保存できません', ({ text, name }) => files.saveExport('json', text, name)),
     saveMidi: guarded('save', '保存できません', ({ bytes, name }) => files.saveExport('midi', bytes, name)),
     saveMusicXml: guarded('save', '保存できません', ({ text, name }) => files.saveExport('musicxml', text, name)),

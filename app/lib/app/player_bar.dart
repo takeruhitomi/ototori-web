@@ -278,6 +278,11 @@ Future<void> showLoopSheet(BuildContext context, PracticeSession s) {
   return showOtotoriSheet<void>(context, title: '区間ループ', builder: (context) => ListenableBuilder(listenable: s, builder: (context, _) {
     final text = Theme.of(context).textTheme;
     final c = OtotoriColors.of(context);
+    final plan = s.plan;
+    if (plan == null || plan.order.isEmpty) return const SizedBox.shrink();
+    // The score can have become shorter since the loop was chosen.
+    final last = plan.order.length - 1;
+    final loopFrom = s.loopFrom.clamp(0, last), loopTo = s.loopTo.clamp(loopFrom, last);
     String label(int i) {
       final source = plan.order[i];
       final repeated = plan.order.where((m) => m == source).length > 1;
@@ -296,8 +301,8 @@ Future<void> showLoopSheet(BuildContext context, PracticeSession s) {
     return SingleChildScrollView(padding: const EdgeInsets.only(bottom: 24), child: Column(children: [
       GroupedSection(footer: '繰り返し記号のある曲では、演奏する順番で数えます。', children: [
         SwitchListTile(title: const Text('ループする'), value: s.loop, onChanged: (v) => s.setLoop(v)),
-        picker('開始', s.loopFrom, (v) => s.setLoop(s.loop, from: v, to: s.loopTo < v ? v : s.loopTo)),
-        picker('終了', s.loopTo, (v) => s.setLoop(s.loop, from: s.loopFrom > v ? v : s.loopFrom, to: v)),
+        picker('開始', loopFrom, (v) => s.setLoop(s.loop, from: v, to: loopTo < v ? v : loopTo)),
+        picker('終了', loopTo, (v) => s.setLoop(s.loop, from: loopFrom > v ? v : loopFrom, to: v)),
         ListTile(leading: Icon(Icons.my_location_rounded, color: c.tint),
           title: Text('今の小節から4小節', style: TextStyle(color: c.tint)),
           onTap: () {

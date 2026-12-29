@@ -1,5 +1,17 @@
 import 'package:flutter/material.dart';
+import '../score.dart';
 import 'theme.dart';
+
+/// Each staff's part color, dark enough to read on white paper in both themes.
+List<Color> paperPartColors(BuildContext context, ScoreDocument score) {
+  final parts = OtotoriColors.of(context).parts;
+  return [for (final s in score.staves) () {
+    final role = '${s['role']}';
+    final color = role.startsWith('piano') ? parts.piano : parts.forPart('${s['id']}', '${s['name'] ?? ''}');
+    final hsl = HSLColor.fromColor(color);
+    return hsl.lightness > 0.48 ? hsl.withLightness(0.42).toColor() : color;
+  }()];
+}
 
 /// HIG inset-grouped section: optional header and footer around rounded rows.
 class GroupedSection extends StatelessWidget {

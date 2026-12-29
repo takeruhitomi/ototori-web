@@ -11,7 +11,7 @@ import 'theme.dart';
 /// by dragging the panel header to the right, the close button or the backdrop.
 class SidePanel extends StatefulWidget {
   const SidePanel({super.key, required this.open, required this.panel, required this.child,
-    this.docked = false, this.width = 360, this.title = '', this.edgeLabel = ''});
+    this.docked = false, this.width = 360, this.title = '', this.edgeLabel = '', this.edgeEnabled = true});
   final ValueNotifier<bool> open;
   final Widget panel;
   final Widget child;
@@ -20,6 +20,8 @@ class SidePanel extends StatefulWidget {
   final String title;
   /// Accessibility label of the edge handle.
   final String edgeLabel;
+  /// Off while the content needs drags at its right edge.
+  final bool edgeEnabled;
   @override
   State<SidePanel> createState() => _SidePanelState();
 }
@@ -38,7 +40,7 @@ class _SidePanelState extends State<SidePanel> with SingleTickerProviderStateMix
   /// allows up to 200dp per edge) so the swipe reaches the panel.
   void _updateExclusion() {
     if (!mounted) return;
-    final visible = TickerMode.valuesOf(context).enabled && _t.value == 0;
+    final visible = widget.edgeEnabled && TickerMode.valuesOf(context).enabled && _t.value == 0;
     final box = _edgeKey.currentContext?.findRenderObject() as RenderBox?;
     var rects = <List<double>>[];
     if (visible && box != null && box.hasSize && box.attached) {
@@ -122,8 +124,8 @@ class _SidePanelState extends State<SidePanel> with SingleTickerProviderStateMix
         // The edge strip stays mounted (same key, same slot) so a drag that
         // starts on it survives the panel beginning to move.
         final edge = Positioned(key: _edgeKey, right: 0, top: 0, bottom: 0, width: 24, child: IgnorePointer(
-          ignoring: t > 0 && !_dragging,
-          child: Semantics(
+          ignoring: !widget.edgeEnabled || (t > 0 && !_dragging),
+          child: Offstage(offstage: !widget.edgeEnabled, child: Semantics(
             button: true, label: widget.edgeLabel,
             onTap: () => widget.open.value = true,
             child: GestureDetector(
@@ -134,7 +136,7 @@ class _SidePanelState extends State<SidePanel> with SingleTickerProviderStateMix
                 width: 5, height: 56, margin: const EdgeInsets.only(right: 3),
                 decoration: BoxDecoration(color: c.tertiaryLabel.withValues(alpha: 0.55), borderRadius: BorderRadius.circular(3))))),
             ),
-          ),
+          )),
         ));
         if (widget.docked) {
           return Row(children: [

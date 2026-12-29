@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import '../midi_export.dart';
 import '../musicxml_export.dart';
+import '../musicxml_import.dart';
 import '../project_backup.dart';
 import '../project_persistence.dart';
 import '../score.dart';
@@ -75,6 +77,32 @@ class Library extends ChangeNotifier {
     final text = await channel.invokeMethod<String>('pick');
     if (text == null) return null;
     return add(ScoreDocument.parse(text));
+  }
+
+  /// Picks a .musicxml / .xml / .mxl file and returns its XML text, or null if
+  /// cancelled. Call it directly from a tap: browsers require that.
+  Future<({String text, String name})?> pickMusicXml() async {
+    try {
+      final raw = await channel.invokeMapMethod<String, Object?>('pickMusicXml');
+      if (raw == null) return null;
+      return (text: raw['text'] as String, name: '${raw['name'] ?? ''}');
+    } on MissingPluginException {
+      throw const FormatException('この端末では MusicXML の読み込みにまだ対応していません。ブラウザ版を使ってください。');
+    }
+  }
+
+  /// Adds MusicXML text as a new entry. [name] is the file name, used as the
+  /// title when the file has none. Returns the new id.
+  Future<String> importMusicXmlText(String text, {String? name}) {
+    final title = name?.replaceFirst(RegExp(r'\.(musicxml|mxl|xml)$', caseSensitive: false), '').trim();
+    final score = MusicXmlImporter().import(text, fallbackTitle: title == null || title.isEmpty ? null : title);
+    return add(ScoreDocument.fromProject(jsonEncode(score)));
+  }
+
+  /// Picks a MusicXML file and adds it. Returns the new id, or null if cancelled.
+  Future<String?> importMusicXml() async {
+    final picked = await pickMusicXml();
+    return picked == null ? null : importMusicXmlText(picked.text, name: picked.name);
   }
 
   /// Entries of the same song (shared copies), newest first.

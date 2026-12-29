@@ -338,7 +338,7 @@ function zipDirectory(bytes) {
 }
 
 /** Inflates an entry, failing as soon as it grows past maximum (ProjectArchive.copy). */
-function entryData(bytes, entry, maximum) {
+function entryData(bytes, entry, maximum, tooLarge = 'バックアップが大きすぎます。') {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const at = entry.offset;
   require(at + 30 <= bytes.length && view.getUint32(at, true) === 0x04034b50, 'ZIP が壊れています。');
@@ -348,7 +348,7 @@ function entryData(bytes, entry, maximum) {
   require(end <= bytes.length, 'ZIP が壊れています。');
   const data = bytes.subarray(start, end);
   if (entry.method === 0) {
-    require(data.length <= maximum, 'バックアップが大きすぎます。');
+    require(data.length <= maximum, tooLarge);
     return data;
   }
   require(entry.method === 8, 'この ZIP の圧縮形式には対応していません。');
@@ -356,7 +356,7 @@ function entryData(bytes, entry, maximum) {
   let total = 0, finished = false;
   const inflater = new Inflate((chunk, final) => {
     total += chunk.length;
-    require(total <= maximum, 'バックアップが大きすぎます。');
+    require(total <= maximum, tooLarge);
     if (chunk.length) chunks.push(chunk);
     if (final) finished = true;
   });
@@ -567,6 +567,92 @@ export async function pickScoreJson() {
   require(bytes.length <= MAX_SCORE_FILE, 'ファイルが大きすぎます。');
   return utf8Text(bytes);
 }
+
+// ====================================================================== MusicXML
+
+const MAX_MUSICXML = 30_000_000;
+const MUSICXML_TOO_LARGE = 'MusicXML が大きすぎます。';
+const MUSICXML_ACCEPT = '.musicxml,.xml,.mxl,application/vnd.recordare.musicxml+xml,'
+  + 'application/vnd.recordare.musicxml,application/xml,text/xml';
+
+/** XML bytes as text: UTF-16 by its BOM, else the declared encoding, else UTF-8. BOMs are dropped. */
+function xmlText(bytes) {
+  let encoding = 'utf-8';
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) encoding = 'utf-16le';
+  else if (bytes[0] === 0xfe && bytes[1] === 0xff) encoding = 'utf-16be';
+  else {
+    const head = String.fromCharCode(...bytes.subarray(0, 200));
+    const declared = /^(?:\xef\xbb\xbf)?<\?xml[^>]*\sencoding\s*=\s*["']([A-Za-z0-9._-]+)["']/.exec(head)?.[1];
+    if (declared && !/^utf-?(8|16)$/i.test(declared)) encoding = declared;
+  }
+  try { return new TextDecoder(encoding).decode(bytes); }
+  catch (e) {
+    if (e instanceof RangeError) throw new Error(`この文字コードの MusicXML には対応していません（${encoding}）。`);
+    throw e;
+  }
+}
+
+const unescapeXml = (text) => text.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (match, name) => {
+  if (name[0] !== '#') return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[name];
+  const code = name[1] === 'x' ? parseInt(name.slice(2), 16) : Number(name.slice(1));
+  return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+});
+
+/**
+ * The MusicXML text of a picked file: plain .musicxml/.xml, or the score inside
+ * a compressed .mxl (the root file META-INF/container.xml names).
+ */
+export function extractMusicXmlFromBytes(input, name = '') {
+  const bytes = bytesOf(input);
+  require(bytes.length > 0, 'ファイルが空です。');
+  require(bytes.length <= MAX_MUSICXML, MUSICXML_TOO_LARGE);
+  const zipped = bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+  if (!zipped) {
+    require(!/\.mxl$/i.test(name), '.mxl ファイルが壊れています。');
+    return xmlText(bytes);
+  }
+  const directory = zipDirectory(bytes);
+  const read = (entry) => xmlText(entryData(bytes, entry, MAX_MUSICXML, MUSICXML_TOO_LARGE));
+  // Names without the UTF-8 flag may still be UTF-8.
+  const utf8Name = (entry) => utf8Text(Uint8Array.from(entry.name, (c) => c.charCodeAt(0) & 0xff));
+  const find = (path) => directory.find((e) => e.name === path || (!(e.flags & 0x800) && utf8Name(e) === path));
+  const container = find('META-INF/container.xml');
+  if (container) {
+    // The container names the score: no other entry may stand in for it.
+    const score = rootEntry(directory, utf8Name, read(container));
+    require(score != null, '.mxl の META-INF/container.xml が指す楽譜が中にありません。');
+    return read(score);
+  }
+  const score = directory.find((e) => /\.(xml|musicxml)$/i.test(e.name) && !e.name.startsWith('META-INF/'));
+  require(score != null, '.mxl の中に楽譜が見つかりません。');
+  return read(score);
+}
+
+/** The entry of the first rootfile of container.xml, or null. */
+function rootEntry(directory, utf8Name, containerText) {
+  const root = /<rootfile\b[^>]*?\sfull-path\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(containerText.replace(/<!--[\s\S]*?-->/g, ''));
+  if (!root) return null;
+  const declared = unescapeXml(root[1] ?? root[2]);
+  const paths = [declared];
+  // full-path is a URI, so some writers percent-encode it.
+  try { paths.push(decodeURIComponent(declared)); } catch { /* a literal % */ }
+  const plain = (path) => path.replace(/^(?:\.?\/)+/, '');
+  const names = (e) => (e.flags & 0x800 ? [e.name] : [e.name, utf8Name(e)]).map(plain);
+  const wanted = paths.map(plain);
+  const find = (same) => directory.find((e) => names(e).some((name) => wanted.some((path) => same(name, path))));
+  return find((a, b) => a === b) ?? find((a, b) => a.toLowerCase() === b.toLowerCase()) ?? null;
+}
+
+/** The 'pickMusicXml' handler: {text, name}, or null when cancelled. */
+export async function pickMusicXml() {
+  const [file] = await pickFiles({ accept: MUSICXML_ACCEPT });
+  if (!file) return null;
+  require(file.size <= MAX_MUSICXML, MUSICXML_TOO_LARGE);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return { text: extractMusicXmlFromBytes(bytes, file.name), name: file.name };
+}
+
+// ====================================================================== song file input
 
 const ARCHIVE_ACCEPT = '.zip,.ototori,application/zip,application/x-zip-compressed,application/octet-stream';
 

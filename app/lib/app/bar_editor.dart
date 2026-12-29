@@ -9,8 +9,7 @@ import '../staff_math.dart';
 import 'bar_model.dart';
 import 'practice_session.dart';
 import 'theme.dart';
-
-typedef Selection = ({int staff, int event, int pitch});
+import 'widgets.dart';
 
 /// Fixes one bar at a time, looking at the original.
 ///
@@ -183,7 +182,7 @@ class _BarEditorPageState extends State<BarEditorPage> {
     }
     final heads = view.heads(sel.staff, sel.event);
     final current = heads.where((h) => h.pitch == sel.pitch).firstOrNull;
-    if (current != null && stepOf(current.written, st.fifths) == step) return;
+    if (current != null && current.step == step) return;
     _edit((d) => d.setPitch(sel.staff, measure, sel.event, sel.pitch, sounding));
   }
 }
@@ -286,7 +285,7 @@ class _OriginalState extends State<_Original> {
           behavior: HitTestBehavior.opaque,
           onTapUp: (d) => _tap(d.localPosition, scale),
           child: CustomPaint(painter: _OverlayPainter(view: view, image: widget.image, scale: scale, selected: sel,
-            colors: _OverlayColors.of(context, view.score), tint: c.tint, attention: c.attention,
+            colors: paperPartColors(context, view.score), tint: c.tint, attention: c.attention,
             ghost: ghost == null ? null : (x: ghost.x, y: ghost.y,
               label: spelledName(pitchAtStep(ghost.step, st!.fifths), st.fifths)))),
         )),
@@ -315,21 +314,6 @@ class _OriginalState extends State<_Original> {
   }
 }
 
-/// Part colors readable on white paper in both themes.
-class _OverlayColors {
-  _OverlayColors(this.byStaff);
-  final List<Color> byStaff;
-  static _OverlayColors of(BuildContext context, ScoreDocument score) {
-    final parts = OtotoriColors.of(context).parts;
-    return _OverlayColors([for (final s in score.staves) () {
-      final role = '${s['role']}';
-      final color = role.startsWith('piano') ? parts.piano : parts.forPart('${s['id']}', '${s['name'] ?? ''}');
-      final hsl = HSLColor.fromColor(color);
-      return hsl.lightness > 0.48 ? hsl.withLightness(0.42).toColor() : color;
-    }()]);
-  }
-}
-
 class _OverlayPainter extends CustomPainter {
   _OverlayPainter({required this.view, required this.image, required this.scale, required this.selected,
     required this.colors, required this.tint, required this.attention, required this.ghost});
@@ -337,7 +321,7 @@ class _OverlayPainter extends CustomPainter {
   final ui.Image? image;
   final double scale;
   final Selection? selected;
-  final _OverlayColors colors;
+  final List<Color> colors;
   final Color tint, attention;
   final ({double x, double y, String label})? ghost;
 
@@ -357,7 +341,7 @@ class _OverlayPainter extends CustomPainter {
     for (final st in view.staves) {
       final l = st.lines;
       if (l == null) continue;
-      final color = colors.byStaff[st.staff];
+      final color = colors[st.staff];
       final bar = view.score.measure(st.staff, view.measure);
       final bounds = bar['bounds'] as Map;
       // Barlines as the recognizer placed them.
@@ -399,7 +383,7 @@ class _OverlayPainter extends CustomPainter {
         }
         for (final h in heads) {
           final hh = l.half(h.x);
-          final step = stepOf(h.written, st.fifths);
+          final step = h.step;
           // Ledger lines for heads above or below the staff.
           final ledger = Paint()..color = color.withValues(alpha: 0.75)..strokeWidth = 1.5 * px;
           for (var s = st.bottomStep - 2; s >= step; s -= 2) {
@@ -417,7 +401,7 @@ class _OverlayPainter extends CustomPainter {
             canvas.drawOval(rect, Paint()..color = (chosen ? tint : mark).withValues(alpha: h.suspect ? 0.38 : 0.28));
           }
           canvas.drawOval(rect, Paint()..color = chosen ? tint : mark..style = PaintingStyle.stroke..strokeWidth = (chosen || h.suspect ? 3 : 2) * px);
-          final sign = accidental(h.written, st.fifths);
+          final sign = accidentalOn(step, h.written, st.fifths);
           if (sign.isNotEmpty && h.edited) {
             final tp = TextPainter(text: TextSpan(text: sign, style: TextStyle(color: mark, fontSize: 4.2 * hh, fontWeight: FontWeight.w700)),
               textDirection: TextDirection.ltr)..layout();
@@ -502,11 +486,6 @@ class _PartChips extends StatelessWidget {
   }
 }
 
-String staffName(ScoreDocument score, int i) {
-  final st = score.staves[i];
-  return st['role'] == 'piano_rh' ? 'ピアノ右手' : st['role'] == 'piano_lh' ? 'ピアノ左手' : '${st['name'] ?? st['id']}';
-}
-
 // ------------------------------------------------------------------ strip
 
 /// The selected part's bar as plain notation, laid out by beat.
@@ -519,10 +498,10 @@ class _Strip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = OtotoriColors.of(context);
-    final colors = _OverlayColors.of(context, view.score);
+    final colors = paperPartColors(context, view.score);
     return LayoutBuilder(builder: (context, box) {
       final painter = _StripPainter(view: view, staff: staff, selected: selected?.event, ink: c.label, faint: c.tertiaryLabel,
-        tint: c.tint, attention: c.attention, part: colors.byStaff[staff]);
+        tint: c.tint, attention: c.attention, part: colors[staff]);
       return Semantics(label: '${staffName(view.score, staff)}の認識結果', child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTapUp: (d) {
@@ -589,19 +568,20 @@ class _StripPainter extends CustomPainter {
         canvas.drawRRect(RRect.fromRectAndRadius(Rect.fromLTRB(x - 13, 6, x + 15, size.height - 6), const Radius.circular(8)),
           Paint()..color = tint.withValues(alpha: 0.14));
       }
-      final g = _glyph(duration);
+      final g = noteGlyph(duration);
       if (pitches.isEmpty) {
         _rest(canvas, x, top, g, paint);
         continue;
       }
-      final steps = [for (final p in pitches) stepOf(st.written(p), st.fifths)]..sort();
+      final drawn = [for (var i = 0; i < pitches.length; i++) view.score.noteStep(staff, view.measure, e, i, st.fifths)];
+      final steps = [...drawn]..sort();
       final voice = (event['voice'] as num?)?.toInt() ?? 0;
       final up = voices.length > 1 ? voice == voices.reduce(math.min) : (steps.first + steps.last) / 2 < st.bottomStep + 4;
       final scale = grace ? 0.7 : 1.0;
       final hw = 5.6 * scale, hh = 4.2 * scale;
-      for (final p in pitches) {
-        final written = st.written(p);
-        final step = stepOf(written, st.fifths);
+      for (var i = 0; i < pitches.length; i++) {
+        final written = st.written(pitches[i]);
+        final step = drawn[i];
         final y = yOf(step);
         for (var s = st.bottomStep - 2; s >= step; s -= 2) { canvas.drawLine(Offset(x - 9, yOf(s)), Offset(x + 9, yOf(s)), line); }
         for (var s = st.bottomStep + 10; s <= step; s += 2) { canvas.drawLine(Offset(x - 9, yOf(s)), Offset(x + 9, yOf(s)), line); }
@@ -612,7 +592,7 @@ class _StripPainter extends CustomPainter {
           canvas.drawOval(rect, Paint()..color = color..style = PaintingStyle.stroke..strokeWidth = 1.6);
         } else { canvas.drawOval(rect, paint); }
         canvas.restore();
-        final sign = accidental(written, st.fifths);
+        final sign = accidentalOn(step, written, st.fifths);
         if (sign.isNotEmpty) {
           final tp = TextPainter(text: TextSpan(text: sign, style: TextStyle(color: color, fontSize: 14 * scale, height: 1)),
             textDirection: TextDirection.ltr)..layout();
@@ -636,7 +616,7 @@ class _StripPainter extends CustomPainter {
     }
   }
 
-  void _rest(Canvas canvas, double x, double top, ({bool hollow, bool stem, int flags, int dots, double base}) g, Paint paint) {
+  void _rest(Canvas canvas, double x, double top, NoteGlyph g, Paint paint) {
     final mid = top + 2 * gap;
     if (g.base >= 4) {
       canvas.drawRect(Rect.fromLTWH(x - 6, top + gap, 12, gap / 2), paint);
@@ -654,19 +634,6 @@ class _StripPainter extends CustomPainter {
       }
     }
     for (var d = 0; d < g.dots; d++) { canvas.drawCircle(Offset(x + 10 + d * 5, mid - gap / 2), 1.8, paint); }
-  }
-
-  static ({bool hollow, bool stem, int flags, int dots, double base}) _glyph(double beats) {
-    const bases = [4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625];
-    for (final b in bases) {
-      for (final (dots, factor) in [(0, 1.0), (1, 1.5), (2, 1.75)]) {
-        if ((beats - b * factor).abs() < 1e-6) {
-          return (hollow: b >= 2, stem: b < 4, flags: b >= 1 ? 0 : (math.log(1 / b) / math.ln2).round(), dots: dots, base: b);
-        }
-      }
-    }
-    final b = bases.firstWhere((b) => b <= beats + 1e-9, orElse: () => 0.0625);
-    return (hollow: b >= 2, stem: b < 4, flags: b >= 1 ? 0 : (math.log(1 / b) / math.ln2).round(), dots: 0, base: b);
   }
 
   @override
@@ -707,14 +674,16 @@ class _Inspector extends StatelessWidget {
     final at = order.indexOf(sel.event);
     final piano = '${score.staves[sel.staff]['role']}'.startsWith('piano');
     final pitch = rest ? null : pitches[sel.pitch.clamp(0, pitches.length - 1)];
-    final written = pitch == null ? null : st.written(pitch);
     final heads = view.heads(sel.staff, sel.event);
+    final drawn = rest ? 0 : score.noteStep(sel.staff, m, sel.event, sel.pitch.clamp(0, pitches.length - 1), st.fifths);
+    final names = [for (var p = 0; p < pitches.length; p++)
+      stepName(score.noteStep(sel.staff, m, sel.event, p, st.fifths), st.written(pitches[p]))];
     final suspect = heads.any((h) => h.pitch == sel.pitch && h.suspect);
     final next = score.nextInVoice(sel.staff, m, sel.event);
     final keep = (staff: sel.staff, event: sel.event, pitch: 0);
 
     void stepBy(int delta) {
-      final s = stepOf(written!, st.fifths) + delta;
+      final s = drawn + delta;
       onEdit((d) => d.setPitch(sel.staff, m, sel.event, sel.pitch, st.sounding(pitchAtStep(s, st.fifths))));
     }
     void shift(int delta) => onEdit((d) => d.transpose(sel.staff, m, sel.event, sel.pitch, delta));
@@ -758,7 +727,7 @@ class _Inspector extends StatelessWidget {
       Row(children: [
         IconButton(tooltip: '前の音', onPressed: at > 0 ? () => onSelect(sel.staff, order[at - 1], 0) : null, icon: const Icon(Icons.chevron_left_rounded)),
         Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(rest ? '休符' : [for (final p in pitches) spelledName(st.written(p), st.fifths)].join('・'),
+          Text(rest ? '休符' : names.join('・'),
             style: text.titleLarge!.copyWith(color: suspect ? c.attention : null)),
           Text('${staffName(score, sel.staff)}・${beatName(onset)}・${grace ? '小音符' : durationName(duration, rest: rest)}',
             maxLines: 1, overflow: TextOverflow.ellipsis, style: text.labelMedium!.copyWith(color: c.secondaryLabel)),
@@ -769,7 +738,7 @@ class _Inspector extends StatelessWidget {
       if (suspect) Padding(padding: const EdgeInsets.fromLTRB(12, 0, 12, 6), child: Text(
         'この高さの符頭が原譜で見つかりませんでした。原譜と見比べてください。', style: text.bodySmall!.copyWith(color: c.attention))),
       if (pitches.length > 1) Padding(padding: const EdgeInsets.only(bottom: 6), child: Wrap(spacing: 6, children: [
-        for (var p = 0; p < pitches.length; p++) ChoiceChip(label: Text(spelledName(st.written(pitches[p]), st.fifths)),
+        for (var p = 0; p < pitches.length; p++) ChoiceChip(label: Text(names[p]),
           selected: p == sel.pitch, showCheckmark: false, labelStyle: TextStyle(color: p == sel.pitch ? c.onTint : c.label),
           onSelected: (_) => onSelect(sel.staff, sel.event, p)),
       ])),
@@ -792,7 +761,7 @@ class _Inspector extends StatelessWidget {
           tool('次とつなぐ', Icons.merge_rounded, next == null ? null : () => onEdit((d) => d.mergeWithNext(sel.staff, m, sel.event), then: keep),
             tooltip: '次の音と1つにする'),
           if (!rest) tool('音を足す', Icons.library_add_rounded, () {
-            final w = pitchAtStep(stepOf(written!, st.fifths) + 2, st.fifths);
+            final w = pitchAtStep(drawn + 2, st.fifths);
             final x = BarView.eventX(event);
             final lines = st.lines;
             onEdit((d) => d.addChordTone(sel.staff, m, sel.event, st.sounding(w), head: lines == null || x == null || heads.isEmpty ? null

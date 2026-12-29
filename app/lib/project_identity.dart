@@ -1,5 +1,8 @@
 import 'dart:math';
 
+/// A bar with the IDs of its notes and pitches.
+typedef IdentifiedMeasure = ({Map<String, dynamic> measure, String measureId, List<String> noteIds, List<List<String>> pitchIds});
+
 /// App-private identity metadata; the exchange score format stays unchanged.
 class ProjectIdentity {
   ProjectIdentity(Map<String, dynamic> score, [Object? saved]) : _score = score {
@@ -17,7 +20,7 @@ class ProjectIdentity {
       final parts = score['staves'] as List;
       final savedParts = meta == null ? null : meta['parts'] as List;
       if (savedParts != null && savedParts.length != parts.length) _mismatch();
-      final seen = <String>{};
+      final seen = _used;
       var counter = 0;
       String claim(Object? value, String kind) {
         final id = meta == null ? '$documentId:$kind:${counter++}' : _validId(value);
@@ -62,6 +65,8 @@ class ProjectIdentity {
   late final String documentId;
   late int _revision;
   int get revision => _revision;
+  /// Every part, bar, note and pitch ID in use: none may repeat.
+  final _used = <String>{};
   final _ids = Map<Map, String>.identity();
   final _pitches = Map<Map, List<String>>.identity();
   final _locations = <String, ({int staff, int measure, int event})>{};
@@ -120,8 +125,10 @@ class ProjectIdentity {
       if (at != null && (at.staff != s || at.measure != m)) _mismatch();
     }
     for (var i = 0; i < events.length; i++) {
-      if (pitchIds[i].length != (events[i]['pitches'] as List).length || pitchIds[i].toSet().length != pitchIds[i].length) _mismatch();
+      if (pitchIds[i].length != (events[i]['pitches'] as List).length) _mismatch();
     }
+    _exchange([for (final old in list.cast<Map>()) ...[_ids[old]!, ..._pitches[old]!]],
+      [...noteIds, for (final ids in pitchIds) ...ids]);
     for (final old in list) {
       _locations.remove(_ids.remove(old));
       _pitches.remove(old);
@@ -131,6 +138,64 @@ class ProjectIdentity {
       _ids[events[i]] = noteIds[i];
       _pitches[events[i]] = pitchIds[i];
       _locations[noteIds[i]] = (staff: s, measure: m, event: i);
+    }
+  }
+
+  /// Where the note [noteId] is now; null when it no longer exists.
+  ({int staff, int measure, int event})? whereIs(String noteId) => _locations[noteId];
+
+  /// Replaces [count] bars of staff [s] starting at [at] with [bars], which
+  /// carry their own IDs. Used when a bar is split or two are merged.
+  void replaceMeasures(int s, int at, int count, List<IdentifiedMeasure> bars) {
+    final list = _staff(s)['measures'] as List;
+    final removed = list.sublist(at, at + count).cast<Map>();
+    for (final bar in bars) {
+      final events = bar.measure['events'] as List;
+      if (bar.noteIds.length != events.length || bar.pitchIds.length != events.length) _mismatch();
+      for (var i = 0; i < events.length; i++) {
+        if (bar.pitchIds[i].length != (events[i]['pitches'] as List).length) _mismatch();
+      }
+    }
+    _exchange([for (final m in removed) ...[_ids[m]!,
+        for (final e in m['events'] as List) ...[_ids[e]!, ..._pitches[e as Map]!]]],
+      [for (final bar in bars) ...[bar.measureId, ...bar.noteIds, for (final ids in bar.pitchIds) ...ids]]);
+    for (final m in removed) {
+      _ids.remove(m);
+      for (final e in m['events'] as List) { _ids.remove(e); _pitches.remove(e); }
+    }
+    list.replaceRange(at, at + count, [for (final bar in bars) bar.measure]);
+    for (final bar in bars) {
+      _ids[bar.measure] = bar.measureId;
+      final events = bar.measure['events'] as List;
+      for (var i = 0; i < events.length; i++) {
+        _ids[events[i] as Map] = bar.noteIds[i];
+        _pitches[events[i] as Map] = bar.pitchIds[i];
+      }
+    }
+    _reindex();
+  }
+
+  /// Frees [leaving] and claims [incoming], or refuses an ID used elsewhere
+  /// without changing anything.
+  void _exchange(List<String> leaving, List<String> incoming) {
+    final freed = leaving.toSet(), claimed = <String>{};
+    for (final id in incoming) {
+      if (!claimed.add(id) || (_used.contains(id) && !freed.contains(id))) _mismatch();
+    }
+    _used..removeAll(freed)..addAll(claimed);
+  }
+
+  void _reindex() {
+    _locations.clear();
+    _measureLocations.clear();
+    final staves = _score['staves'] as List;
+    for (var s = 0; s < staves.length; s++) {
+      final measures = staves[s]['measures'] as List;
+      for (var m = 0; m < measures.length; m++) {
+        _measureLocations[_ids[measures[m]]!] = (staff: s, measure: m);
+        final events = measures[m]['events'] as List;
+        for (var e = 0; e < events.length; e++) { _locations[_ids[events[e]]!] = (staff: s, measure: m, event: e); }
+      }
     }
   }
 

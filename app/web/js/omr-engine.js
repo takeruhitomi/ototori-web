@@ -15,7 +15,7 @@ import { detectStaves, restoreLeft } from './omr-geometry.js';
 import { clahe, resizeLinear, pageX, prepareStaff, canvasFor, canvasOf, crop, inkMask } from './omr-image.js';
 import { analyze, systemToMap } from './omr-layout.js';
 import { place, placeToList } from './omr-placement.js';
-import { corroboratedEnds, measureCount } from './omr-evidence.js';
+import { corroboratedEnds, measureCount, sharesBarlines, systemStaves } from './omr-evidence.js';
 import { findBrokenPianoSystems, grandCropBounds, splitGrandStaffAutoT, mergeGrandPianoHand } from './omr-grand-piano.js';
 
 const ORT_VERSION = '1.31.1';
@@ -827,10 +827,66 @@ const sameSymbols = (a, b) => a.length === b.length && a.every((s, i) => s.every
 const noteCount = (symbols) => symbols.filter((s) => s[0].startsWith('note_') && s[1] !== '.').length;
 const header = (symbols) => symbols.filter((s) => s[0].startsWith('clef_') || s[0].startsWith('keySignature_'));
 
+/** Wider windows for a second reading, at least one space clear of the neighbouring staves. */
+function retryBounds(height, geometry, bounds, before, after) {
+  const spacing = geometry.spacing;
+  const ceiling = Math.max(0, Math.trunc((before ? before.lines[before.lines.length - 1] : 0) + spacing));
+  const floor = Math.min(height, Math.trunc(after ? after.lines[0] - spacing : height));
+  const raised = (extra) => Math.min(bounds.top, Math.max(ceiling, Math.trunc(bounds.top - extra * spacing)));
+  const lowered = (extra) => Math.max(bounds.bottom, Math.min(floor, Math.ceil(bounds.bottom + extra * spacing)));
+  return [
+    { ...bounds, top: raised(2.0) },
+    { ...bounds, top: raised(6.0) },
+    { ...bounds, top: raised(2.5), bottom: lowered(2.5) },
+  ].filter((it) => it.top !== bounds.top || it.bottom !== bounds.bottom);
+}
+
+/**
+ * Reads a staff again when its measure count disagrees with barlines
+ * corroborated by its system, and other staves that show those barlines read
+ * that many measures. primary: per staff [geometry, canvas]; read: this staff's
+ * {canvas, decoded, symbols}; symbolsOf(k) resolves to staff k's symbols.
+ */
+async function retryAgainstBarlines(gray, width, height, primary, index, read,
+  { strokes, symbolsOf, decode, cancelled, warnings }) {
+  const geometries = primary.map((p) => p[0]);
+  const geometry = geometries[index];
+  const siblings = systemStaves(geometries, index);
+  const ends = corroboratedEnds(gray, width, height, geometry, siblings, strokes);
+  if (ends.length === 0 || measureCount(read.symbols) === ends.length) return read;
+  // Staves of another system can fall within the grouping gap: they do not count.
+  const sharing = siblings.map((s) => geometries.indexOf(s))
+    .filter((k) => sharesBarlines(gray, width, height, geometry, geometries[k], ends, strokes))
+    .sort((a, b) => Math.abs(a - index) - Math.abs(b - index));
+  // A two-staff system has one other staff to agree with.
+  const needed = Math.max(1, Math.min(2, sharing.length));
+  let agreeing = 0;
+  for (const k of sharing) {
+    if (measureCount(await symbolsOf(k)) === ends.length && ++agreeing >= needed) break;
+  }
+  if (agreeing < needed) return read;
+
+  const originalNotes = noteCount(read.symbols);
+  const originalHeader = header(read.symbols);
+  for (const bounds of retryBounds(height, geometry, read.canvas.bounds, geometries[index - 1], geometries[index + 1])) {
+    checkCancelled(cancelled);
+    const canvas = { pixels: canvasFor(gray, width, height, geometry, bounds), bounds };
+    const decoded = await decode(canvas.pixels);
+    const symbols = decoded.tokens.map(named);
+    if (decoded.reachedEos && measureCount(symbols) === ends.length &&
+        noteCount(symbols) >= originalNotes && sameSymbols(header(symbols), originalHeader)) {
+      warnings.push(`五線 ${index + 1}: 原譜の同じ段の五線と小節線を照合し、切り出し範囲を広げて再認識しました（${measureCount(read.symbols)} → ${ends.length}小節）。音符は原譜で確認してください。`);
+      return { canvas, decoded, symbols };
+    }
+  }
+  warnings.push(`五線 ${index + 1}: 原譜の小節線は${ends.length}小節、認識記号は${measureCount(read.symbols)}小節です。再認識では一致せず、原譜の確認が必要です。`);
+  return read;
+}
+
 /**
  * PageOmr.recognize on prepared staves (main-thread decoder fallback):
  * decodes every staff, retries a staff whose measure count disagrees with
- * barlines corroborated by both neighbours, and collects the warnings.
+ * barlines corroborated by its system, and collects the warnings.
  */
 async function recognizeStaves(gray, width, height, geometries, cancelled, onProgress, timing) {
   const warnings = [];
@@ -859,48 +915,18 @@ async function recognizeStaves(gray, width, height, geometries, cancelled, onPro
     return [restored, prepareStaff(gray, width, height, restored, geometries[index - 1], geometries[index + 1])];
   });
   const output = [];
+  const strokes = new Map();
+  const symbolsOf = async (k) => output[k]?.symbols ?? (await decode(primary[k][1].pixels)).tokens.map(named);
   for (let index = 0; index < geometries.length; index++) {
     checkCancelled(cancelled);
-    const before = geometries[index - 1], after = geometries[index + 1];
     const geometry = primary[index][0];
     if (geometry !== geometries[index]) warnings.push(`五線 ${index + 1}: 欠落を避けるため、左右の範囲を隣接する五線から補いました。`);
     if (geometry.inferredLine) warnings.push(`五線 ${index + 1}: 1 本の位置を推定しました。`);
-    let canvas = primary[index][1];
     onProgress('staff', index, geometries.length);
-    let decoded = await decode(canvas.pixels);
-    let symbols = decoded.tokens.map(named);
-    const ends = corroboratedEnds(gray, width, height, geometry, before, after);
-    let neighboursAgree = ends.length > 0 && measureCount(symbols) !== ends.length &&
-      output.length > 0 && measureCount(output[output.length - 1].symbols) === ends.length && after != null;
-    if (neighboursAgree) {
-      const next = prepareStaff(gray, width, height, after, geometry, geometries[index + 2]);
-      neighboursAgree = measureCount((await decode(next.pixels)).tokens.map(named)) === ends.length;
-    }
-    if (neighboursAgree) {
-      const originalNotes = noteCount(symbols);
-      const originalHeader = header(symbols);
-      for (const extra of [2.0, 6.0]) {
-        checkCancelled(cancelled);
-        const top = Math.max(0, Math.max(
-          Math.trunc((before ? before.lines[before.lines.length - 1] : 0) + geometry.spacing),
-          Math.trunc(canvas.bounds.top - extra * geometry.spacing)));
-        if (top >= canvas.bounds.top) continue;
-        const bounds = { ...canvas.bounds, top };
-        const retryCanvas = { pixels: canvasFor(gray, width, height, geometry, bounds), bounds };
-        const retry = await decode(retryCanvas.pixels);
-        const retrySymbols = retry.tokens.map(named);
-        if (retry.reachedEos && measureCount(retrySymbols) === ends.length &&
-            noteCount(retrySymbols) >= originalNotes && sameSymbols(header(retrySymbols), originalHeader)) {
-          const oldCount = measureCount(symbols);
-          canvas = retryCanvas; decoded = retry; symbols = retrySymbols;
-          warnings.push(`五線 ${index + 1}: 原譜と隣接する2本の五線の小節線を照合し、切り出し範囲を広げて再認識しました（${oldCount} → ${ends.length}小節）。音符は原譜で確認してください。`);
-          break;
-        }
-      }
-      if (measureCount(symbols) !== ends.length) {
-        warnings.push(`五線 ${index + 1}: 原譜の小節線は${ends.length}小節、認識記号は${measureCount(symbols)}小節です。再認識では一致せず、原譜の確認が必要です。`);
-      }
-    }
+    const first = await decode(primary[index][1].pixels);
+    const { canvas, decoded, symbols } = await retryAgainstBarlines(gray, width, height, primary, index,
+      { canvas: primary[index][1], decoded: first, symbols: first.tokens.map(named) },
+      { strokes, symbolsOf, decode, cancelled, warnings });
     if (!decoded.reachedEos) warnings.push(`五線 ${index + 1}: 記号の生成が上限に達しました。`);
     output.push({ geometry, crop: canvas.bounds, decoded, symbols });
   }
@@ -1009,47 +1035,16 @@ async function recognizeStavesWorkers(gray, width, height, geometries, cancelled
     const results = await Promise.all(primaryPromises);
 
     const output = [];
+    const strokes = new Map();
+    const symbolsOf = (k) => output[k]?.symbols ?? results[k].tokens.map(named);
     for (let index = 0; index < geometries.length; index++) {
       checkCancelled(cancelled);
-      const before = geometries[index - 1], after = geometries[index + 1];
       const geometry = primary[index][0];
       if (geometry !== geometries[index]) warnings.push(`五線 ${index + 1}: 欠落を避けるため、左右の範囲を隣接する五線から補いました。`);
       if (geometry.inferredLine) warnings.push(`五線 ${index + 1}: 1 本の位置を推定しました。`);
-      let canvas = primary[index][1];
-      let decoded = results[index];
-      let symbols = decoded.tokens.map(named);
-      const ends = corroboratedEnds(gray, width, height, geometry, before, after);
-      let neighboursAgree = ends.length > 0 && measureCount(symbols) !== ends.length &&
-        output.length > 0 && measureCount(output[output.length - 1].symbols) === ends.length && after != null;
-      if (neighboursAgree) {
-        const next = prepareStaff(gray, width, height, after, geometry, geometries[index + 2]);
-        neighboursAgree = measureCount((await startDecode(next.pixels)).tokens.map(named)) === ends.length;
-      }
-      if (neighboursAgree) {
-        const originalNotes = noteCount(symbols);
-        const originalHeader = header(symbols);
-        for (const extra of [2.0, 6.0]) {
-          checkCancelled(cancelled);
-          const top = Math.max(0, Math.max(
-            Math.trunc((before ? before.lines[before.lines.length - 1] : 0) + geometry.spacing),
-            Math.trunc(canvas.bounds.top - extra * geometry.spacing)));
-          if (top >= canvas.bounds.top) continue;
-          const bounds = { ...canvas.bounds, top };
-          const retryCanvas = { pixels: canvasFor(gray, width, height, geometry, bounds), bounds };
-          const retry = await startDecode(retryCanvas.pixels);
-          const retrySymbols = retry.tokens.map(named);
-          if (retry.reachedEos && measureCount(retrySymbols) === ends.length &&
-              noteCount(retrySymbols) >= originalNotes && sameSymbols(header(retrySymbols), originalHeader)) {
-            const oldCount = measureCount(symbols);
-            canvas = retryCanvas; decoded = retry; symbols = retrySymbols;
-            warnings.push(`五線 ${index + 1}: 原譜と隣接する2本の五線の小節線を照合し、切り出し範囲を広げて再認識しました（${oldCount} → ${ends.length}小節）。音符は原譜で確認してください。`);
-            break;
-          }
-        }
-        if (measureCount(symbols) !== ends.length) {
-          warnings.push(`五線 ${index + 1}: 原譜の小節線は${ends.length}小節、認識記号は${measureCount(symbols)}小節です。再認識では一致せず、原譜の確認が必要です。`);
-        }
-      }
+      const { canvas, decoded, symbols } = await retryAgainstBarlines(gray, width, height, primary, index,
+        { canvas: primary[index][1], decoded: results[index], symbols: results[index].tokens.map(named) },
+        { strokes, symbolsOf, decode: startDecode, cancelled, warnings });
       if (!decoded.reachedEos) warnings.push(`五線 ${index + 1}: 記号の生成が上限に達しました。`);
       output.push({ geometry, crop: canvas.bounds, decoded, symbols });
     }

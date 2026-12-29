@@ -26,7 +26,11 @@ class _LibraryTabState extends State<LibraryTab> {
 
   Future<void> _import(String kind) => _guard(() async {
     final scope = OtotoriScope.of(context);
-    final id = kind == 'backup' ? await scope.library.restoreBackup(attached: () => mounted) : await scope.library.importJson();
+    final id = switch (kind) {
+      'backup' => await scope.library.restoreBackup(attached: () => mounted),
+      'musicxml' => await scope.library.importMusicXml(),
+      _ => await scope.library.importJson(),
+    };
     if (id != null && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('ライブラリに追加しました。')));
     }
@@ -99,6 +103,7 @@ class _LibraryTabState extends State<LibraryTab> {
           SliverAppBar.large(title: const Text('ライブラリ'), backgroundColor: c.background, actions: [
             PopupMenuButton<String>(tooltip: '読み込む', icon: const Icon(Icons.file_download_outlined), onSelected: _import, itemBuilder: (context) => const [
               PopupMenuItem(value: 'backup', child: ListTile(leading: Icon(Icons.unarchive_rounded), title: Text('曲ファイル (.ototori) / バックアップを開く'))),
+              PopupMenuItem(value: 'musicxml', child: ListTile(leading: Icon(Icons.description_rounded), title: Text('MusicXML (.musicxml / .mxl) を読み込む'))),
               PopupMenuItem(value: 'json', child: ListTile(leading: Icon(Icons.data_object_rounded), title: Text('score.jsonを読み込む'))),
             ]),
             const SizedBox(width: 4),

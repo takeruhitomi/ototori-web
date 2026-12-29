@@ -34,6 +34,45 @@ int stepOf(int midi, int fifths) {
   return s.octave * 7 + s.letter;
 }
 
+/// The step a head is drawn on when it is printed on [printed]. A black key
+/// foreign to the key can be spelled two ways (B♭ or A♯): the printed line
+/// decides. Everything else follows [spell].
+int drawnStep(int written, int fifths, int printed) {
+  final s = spell(written, fifths);
+  final step = s.octave * 7 + s.letter;
+  if (step == printed || s.alter == keyAlteration(s.letter, fifths) || _naturals.contains(written % 12)) return step;
+  return (written - pitchAtStep(printed, 0)).abs() == 1 ? printed : step;
+}
+
+/// [midi] written on the given letter (0 = C … 6 = B), such as E♯ for F or B♭
+/// for A♯. Null when [letter] is not a letter within two semitones of it.
+({int letter, int alter, int octave})? spellAs(int midi, Object? letter) {
+  if (letter is! int || letter < 0 || letter > 6) return null;
+  final alter = (midi - _naturals[letter] + 6) % 12 - 6;
+  return alter.abs() > 2 ? null : (letter: letter, alter: alter, octave: (midi - alter) ~/ 12 - 1);
+}
+
+/// The step [event] spells its pitch [sounding] on, when an edit or an import
+/// chose a spelling other than the key's (`spelling`: pitch -> letter).
+int? spelledStep(Map event, int sounding, int written) {
+  final spelling = event['spelling'];
+  final s = spellAs(written, spelling is Map ? spelling['$sounding'] : null);
+  return s == null ? null : s.octave * 7 + s.letter;
+}
+
+/// '♯', '♭', '♮' when [midi] drawn on [step] needs an accidental, else ''.
+String accidentalOn(int step, int midi, int fifths) {
+  final alter = midi - pitchAtStep(step, 0);
+  if (alter == keyAlteration(step % 7, fifths)) return '';
+  return switch (alter) { 1 => '♯', -1 => '♭', 2 => '𝄪', -2 => '𝄫', _ => '♮' };
+}
+
+/// The name of [midi] drawn on [step], such as B♭4.
+String stepName(int step, int midi) {
+  final mark = switch (midi - pitchAtStep(step, 0)) { 1 => '♯', -1 => '♭', 2 => '𝄪', -2 => '𝄫', _ => '' };
+  return '${const ['C', 'D', 'E', 'F', 'G', 'A', 'B'][step % 7]}$mark${step ~/ 7}';
+}
+
 /// The key's pitch on a step.
 int pitchAtStep(int step, int fifths) {
   final letter = step % 7, octave = step ~/ 7;

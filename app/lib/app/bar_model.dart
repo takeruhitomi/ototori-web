@@ -3,6 +3,29 @@ import 'dart:ui' show Offset, Rect, Size;
 import '../score.dart';
 import '../staff_math.dart';
 
+/// The chosen note: a staff, an event of the bar and one of its pitches.
+typedef Selection = ({int staff, int event, int pitch});
+
+String staffName(ScoreDocument score, int i) {
+  final st = score.staves[i];
+  return st['role'] == 'piano_rh' ? 'ピアノ右手' : st['role'] == 'piano_lh' ? 'ピアノ左手' : '${st['name'] ?? st['id']}';
+}
+
+/// How a note or rest of [beats] quarter beats is engraved.
+typedef NoteGlyph = ({bool hollow, bool stem, int flags, int dots, double base});
+
+NoteGlyph noteGlyph(double beats) {
+  const bases = [4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625];
+  NoteGlyph of(double b, int dots) =>
+    (hollow: b >= 2, stem: b < 4, flags: b >= 1 ? 0 : (math.log(1 / b) / math.ln2).round(), dots: dots, base: b);
+  for (final b in bases) {
+    for (final (dots, factor) in [(0, 1.0), (1, 1.5), (2, 1.75)]) {
+      if ((beats - b * factor).abs() < 1e-6) return of(b, dots);
+    }
+  }
+  return of(bases.firstWhere((b) => b <= beats + 1e-9, orElse: () => 0.0625), 0);
+}
+
 /// One staff of one bar as the editor sees it.
 class BarStaff {
   BarStaff({required this.staff, required this.lines, required this.bottomStep, required this.fifths, required this.offset});
@@ -19,11 +42,13 @@ class BarStaff {
 /// A note head as drawn over the original page (1920-wide page pixels).
 class DrawnHead {
   const DrawnHead({required this.pitch, required this.x, required this.y, required this.written,
-    required this.suspect, required this.edited});
+    required this.step, required this.suspect, required this.edited});
   /// Index into the event's `pitches`.
   final int pitch;
   final double x, y;
   final int written;
+  /// Staff step it is drawn on.
+  final int step;
   /// Not found on the image at the recognized height: likely a wrong pitch.
   final bool suspect;
   /// Moved or added by the singer (or placed by estimation).
@@ -53,11 +78,8 @@ class BarView {
       final bar = score.measure(s, m);
       page ??= bar['page'] as int?;
       system ??= bar['system'] as int?;
-      final staff = score.staves[s] as Map;
       final lines = StaffLines.of(bar['bounds']);
-      final clef = '${bar['clef'] ?? ''}'.isNotEmpty ? '${bar['clef']}' : '${staff['clef'] ?? ''}'.isNotEmpty ? '${staff['clef']}'
-        : RegExp('bass|バス|lh', caseSensitive: false).hasMatch('${staff['voice_type']} ${staff['name']} ${staff['role']}') ? 'F' : 'G';
-      staves.add(BarStaff(staff: s, lines: lines, bottomStep: clefBottom(clef.substring(0, 1)),
+      staves.add(BarStaff(staff: s, lines: lines, bottomStep: score.bottomStep(s, m),
         fifths: (bar['key_fifths'] as num?)?.toInt() ?? 0, offset: score.writtenOffset(s, m)));
       final bounds = bar['bounds'];
       if (lines != null && bounds is Map) {
@@ -190,8 +212,9 @@ class BarView {
         final x = (h['x'] as num?)?.toDouble() ?? eventX(event) ?? lines.x0;
         final y0 = (h['y'] as num).toDouble();
         final written = h['pitch'] as int;
-        final was = lines.stepAt(y0, x, staff.bottomStep), now = stepOf(written, staff.fifths);
-        return DrawnHead(pitch: p, x: x, y: y0 - (now - was) * lines.half(x), written: written,
+        final was = lines.stepAt(y0, x, staff.bottomStep);
+        final now = spelledStep(event, pitches[p] as int, written) ?? drawnStep(written, staff.fifths, was);
+        return DrawnHead(pitch: p, x: x, y: y0 - (now - was) * lines.half(x), written: written, step: now,
           suspect: h['snapped'] != true && h['manual'] != true && now == was, edited: h['manual'] == true || now != was);
       }()];
     }
@@ -199,8 +222,9 @@ class BarView {
     if (x == null) return const [];
     return [for (var p = 0; p < pitches.length; p++) () {
       final written = staff.written(pitches[p] as int);
-      return DrawnHead(pitch: p, x: x, y: lines.yOf(stepOf(written, staff.fifths), x, staff.bottomStep),
-        written: written, suspect: false, edited: true);
+      final step = score.noteStep(s, measure, e, p, staff.fifths);
+      return DrawnHead(pitch: p, x: x, y: lines.yOf(step, x, staff.bottomStep), written: written, step: step,
+        suspect: false, edited: true);
     }()];
   }
 
@@ -322,8 +346,8 @@ Map<int, List<NoteMark>> noteMarks(ScoreDocument score, Map? layout) {
         }
         for (final head in view.heads(st.staff, e)) {
           final half = lines.half(head.x);
-          final step = stepOf(head.written, st.fifths);
-          final alter = spell(head.written, st.fifths).alter;
+          final step = head.step;
+          final alter = head.written - pitchAtStep(step, 0);
           final before = inEffect[step] ?? keyAlteration(step % 7, st.fifths);
           inEffect[step] = alter;
           final sign = alter == before ? '' : switch (alter) { 1 => '♯', -1 => '♭', 2 => '𝄪', -2 => '𝄫', _ => '♮' };

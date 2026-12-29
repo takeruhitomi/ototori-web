@@ -1,6 +1,7 @@
 import 'omr_symbols.dart';
 import 'dart:convert';
 import 'repeat_plan.dart';
+import 'staff_math.dart';
 
 /// Written-order MusicXML; pitch values remain sounding MIDI values as in IR.
 class MusicXmlExporter {
@@ -114,7 +115,10 @@ class MusicXmlExporter {
         out.write('<time><beats>${time[0]}</beats><beat-type>${time[1]}</beat-type></time>');
         if (group.length > 1) out.write('<staves>${group.length}</staves>');
         for (var s = 0; s < group.length; s++) {
-          final clef = '${measures[s]['clef'] ?? group[s]['clef'] ?? 'G'}';
+          // Recognition leaves '' where it read no clef.
+          var clef = '${measures[s]['clef'] ?? ''}';
+          if (clef.isEmpty) clef = '${group[s]['clef'] ?? ''}';
+          if (clef.isEmpty) clef = group[s]['role'] == 'piano_lh' || group[s]['voice_type'] == 'bass' ? 'F' : 'G';
           final sign = clef.startsWith('F') ? 'F' : clef.startsWith('C') ? 'C' : 'G';
           out.write('<clef number="${s + 1}"><sign>$sign</sign><line>${sign == 'F' ? 4 : sign == 'C' ? 3 : 2}</line>');
           if (clef.contains('8vb')) out.write('<clef-octave-change>-1</clef-octave-change>');
@@ -168,10 +172,9 @@ class MusicXmlExporter {
                 if (grace) out.write('<grace/>');
                 if (i > 0) out.write('<chord/>');
                 if (pitches.isEmpty) { out.write('<rest/>'); } else {
-                  final pitch = pitches[i];
-                  const steps = ['C', 'C', 'D', 'D', 'E', 'F', 'F', 'G', 'G', 'A', 'A', 'B'];
-                  final sharp = [1, 3, 6, 8, 10].contains(pitch % 12);
-                  out.write('<pitch><step>${steps[pitch % 12]}</step>${sharp ? '<alter>1</alter>' : ''}<octave>${pitch ~/ 12 - 1}</octave></pitch>');
+                  final note = spellAs(pitches[i], (event['spelling'] as Map?)?['${pitches[i]}'])
+                      ?? spell(pitches[i], (measures[s]['key_fifths'] as num?)?.toInt() ?? 0);
+                  out.write('<pitch><step>${'CDEFGAB'[note.letter]}</step>${note.alter == 0 ? '' : '<alter>${note.alter}</alter>'}<octave>${note.octave}</octave></pitch>');
                 }
                 if (!grace) out.write('<duration>$duration</duration>');
                 // A chord tie covers only the pitches the two chords share.

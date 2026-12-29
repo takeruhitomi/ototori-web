@@ -3,9 +3,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import '../chord_timeline.dart';
 import '../just_intonation.dart';
+import '../musicxml_import.dart';
+import '../playback_settings.dart';
 import '../playback_timeline.dart';
 import '../playback_transport.dart';
 import '../project_persistence.dart';
+import '../repeat_plan.dart';
 import '../score.dart';
 
 /// A sung part or the piano (both piano staves play as one part).
@@ -164,11 +167,16 @@ class PracticeSession extends ChangeNotifier {
     return '${m?['number'] ?? source + 1}';
   }
 
-  void _transportChanged() => notifyListeners();
+  void _transportChanged() {
+    // A one-bar preview that ran out rewinds to the start of its bar.
+    if (_preview != null && !_startingPreview && !transport.playing) unawaited(stopPreview());
+    notifyListeners();
+  }
 
   // ---------------------------------------------------------------- opening
 
   Future<void> open(ScoreDocument document, {String? projectId}) async {
+    _preview = null;
     await transport.reset();
     score = document;
     this.projectId = projectId;
@@ -185,6 +193,7 @@ class PracticeSession extends ChangeNotifier {
   }
 
   Future<void> close() async {
+    _preview = null;
     await transport.reset();
     score = null; projectId = null; _persistence = ProjectPersistence();
     notifyListeners();
@@ -232,8 +241,10 @@ class PracticeSession extends ChangeNotifier {
     masterVolume = 0.8; metroVolume = 0.6; metronome = false; countIn = false; follow = true;
     loop = false; loopFrom = 0; loopTo = 0; focusPart = null; focusMode = FocusMode.emphasis;
     justIntonation = false;
-    final saved = meta['mobile_playback'];
-    if (saved is! Map) return;
+    final stored = meta['mobile_playback'];
+    if (stored is! Map) return;
+    final saved = fitPlayback(stored, score!.data);
+    (score!.data['meta'] as Map)['mobile_playback'] = saved;
     double bounded(dynamic v, double fallback, double min, double max) =>
       v is num && v.isFinite ? v.toDouble().clamp(min, max) : fallback;
     if (saved['tempo'] is num) _tempo = bounded(saved['tempo'], tempo, 20, 400);
@@ -256,6 +267,19 @@ class PracticeSession extends ChangeNotifier {
     focusPart = saved['focus'] is String ? saved['focus'] as String : null;
     focusMode = saved['focusMode'] == 'minus' ? FocusMode.minusOne : FocusMode.emphasis;
     justIntonation = saved['justIntonation'] == true;
+  }
+
+  /// Keeps the loop inside the play order after the score or repeats changed.
+  void _reconcileLoop() {
+    final s = score;
+    if (s == null) return;
+    final fit = fitLoop(loop, loopFrom, loopTo, RepeatPlanner().build(s.data).order.length);
+    loop = fit.loop; loopFrom = fit.from; loopTo = fit.to;
+    final m = s.data['meta'];
+    if (m is Map && m['mobile_playback'] is Map) {
+      m['mobile_playback'] = <String, dynamic>{...(m['mobile_playback'] as Map).cast<String, dynamic>(),
+        'loop': loop, 'loopFrom': loopFrom, 'loopTo': loopTo};
+    }
   }
 
   void _settingsChanged({bool tempoChanged = false, bool clicksChanged = false}) {
@@ -316,6 +340,7 @@ class PracticeSession extends ChangeNotifier {
 
   /// Loop over performed bars [from, to] (indices into the performed order).
   void setLoop(bool enabled, {int? from, int? to}) {
+    if (_preview != null) unawaited(stopPreview());
     final p = plan;
     if (p == null || p.order.isEmpty) return;
     loopFrom = (from ?? loopFrom).clamp(0, p.order.length - 1);
@@ -380,6 +405,7 @@ class PracticeSession extends ChangeNotifier {
 
   Future<void> togglePlay() => _guard(() async {
     if (score == null) return;
+    if (_preview != null) await stopPreview();
     if (!prepared) {
       final count = await _prepare(start: true);
       if (count == 0) notice('再生する音がありません。ミュートと音量を確認してください。');
@@ -391,6 +417,7 @@ class PracticeSession extends ChangeNotifier {
   });
 
   Future<void> stop() => _guard(() async {
+    if (_preview != null) return stopPreview();
     if (!prepared) { _cursor = loop && plan != null ? _loopStart : 0; notifyListeners(); return; }
     await transport.stop();
   });
@@ -400,6 +427,7 @@ class PracticeSession extends ChangeNotifier {
     final p = plan;
     if (p == null) return;
     beat = beat.clamp(0, p.totalBeats);
+    if (_preview != null) await stopPreview();
     if (loop && (beat < _loopStart - 1e-6 || beat >= _loopEnd)) {
       loop = false;
       _settingsChanged();
@@ -430,13 +458,70 @@ class PracticeSession extends ChangeNotifier {
     await seekBeat(p.measureStarts[target]);
   }
 
+  // ------------------------------------------------------------ one-bar preview
+
+  /// Source bar being played on its own, or null.
+  int? get previewMeasure => _preview;
+  int? _preview;
+  double _previewStart = 0;
+  bool _startingPreview = false;
+
+  /// Plays one bar once, with the mixer as it is or with only [soloStaff]'s
+  /// part. The saved loop, solo and tempo stay as they are.
+  Future<void> playMeasure(int measure, {int? soloStaff}) => _guard(() async {
+    final p = plan;
+    final s = score;
+    if (p == null || s == null) return;
+    var index = p.order.isEmpty ? -1 : p.order.indexOf(measure, performedIndex.clamp(0, p.order.length - 1));
+    if (index < 0) index = p.order.indexOf(measure);
+    if (index < 0) { notice('この小節は演奏順に含まれていません。'); return; }
+    String? solo;
+    if (soloStaff != null) {
+      final staff = s.staves[soloStaff] as Map;
+      solo = '${staff['role']}'.startsWith('piano') ? 'piano' : '${staff['id']}';
+    }
+    final from = p.measureStarts[index];
+    final before = position;
+    _preview = measure; _previewStart = from;
+    _startingPreview = true;
+    try {
+      final count = await transport.play(p, tempo: tempo, fromBeat: from, toBeat: from + p.measureLengths[index],
+        volumes: volumes, muted: solo == null ? muted : ({...muted}..remove(solo)), solo: solo == null ? solos : {solo},
+        loop: false, master: masterVolume, instruments: instruments, clicks: _clicks(p), metroVolume: metroVolume,
+        countInBeats: 0, start: true);
+      if (count == 0) notice('再生する音がありません。ミュートと音量を確認してください。');
+    } catch (_) {
+      // The transport already holds the one-bar range: drop it, so that the
+      // next play prepares the whole song again.
+      _preview = null;
+      try { await transport.reset(); } catch (_) {}
+      _cursor = before;
+      notifyListeners();
+      rethrow;
+    } finally {
+      _startingPreview = false;
+    }
+    notifyListeners();
+  });
+
+  /// Ends a one-bar preview and returns the playhead to that bar's start.
+  Future<void> stopPreview() async {
+    if (_preview == null) return;
+    _preview = null;
+    _cursor = _previewStart;
+    await _guard(transport.reset);
+    notifyListeners();
+  }
+
   // ---------------------------------------------------------------- editing
 
   void _edited() {
-    // Bar lengths never change, so the playback position stays valid.
-    final keep = position;
+    // Bar edits keep the piece's length, so the playback position stays valid.
+    final keep = _preview != null ? _previewStart : position;
+    _preview = null;
     _guard(transport.reset);
     _cursor = keep;
+    _reconcileLoop();
     notifyListeners();
     if (projectId != null) save(quiet: true);
   }
@@ -457,10 +542,44 @@ class PracticeSession extends ChangeNotifier {
   void redo() { try { score!.redo(); _edited(); } on FormatException catch (e) { notice(e.message); } }
 
   void applyRepeats(bool enabled, List<Map<String, dynamic>>? regions) {
-    final m = score!.data.putIfAbsent('meta', () => <String, dynamic>{}) as Map;
-    m['repeats_enabled'] = enabled; m['repeat_override'] = regions;
+    try { score!.setRepeats(enabled, regions); }
+    on FormatException catch (e) { notice(e.message); return; }
     loopFrom = 0; loopTo = 0; loop = false;
     _edited();
+  }
+
+  /// Replaces the open song's notes with a MusicXML file edited elsewhere,
+  /// keeping its PDF, mixer settings and library entry.
+  Future<bool> replaceFromMusicXml(String xmlText) async {
+    final s = score;
+    if (s == null) return false;
+    final ScoreDocument merged;
+    try { merged = MusicXmlImporter().mergeIntoExisting(s, xmlText); }
+    on FormatException catch (e) { notice(e.message); return false; }
+    // Saved first: a failed write leaves the open song and its history alone.
+    final pending = _saveTimer?.isActive ?? false;
+    _saveTimer?.cancel();
+    final session = _persistence, revision = s.revision;
+    final String id;
+    saving = true; notifyListeners();
+    try {
+      id = await session.save(merged.encodeProject());
+    } catch (e) {
+      notice(e is PlatformException ? e.message ?? '保存できませんでした。' : e is FormatException ? e.message : '保存できませんでした。');
+      if (identical(score, s) && (pending || s.revision != revision)) _scheduleSave();
+      return false;
+    } finally {
+      saving = false; notifyListeners();
+    }
+    libraryChanged.value++;
+    // Another song may have been opened while writing.
+    if (identical(_persistence, session)) {
+      await open(merged, projectId: id);
+      // An edit made while writing was saved after it: write the result again.
+      if (s.revision != revision) await save(quiet: true);
+    }
+    notice('MusicXML を読み込み、この曲を更新しました。');
+    return true;
   }
 
   Future<void> attachSource() async {
@@ -476,6 +595,7 @@ class PracticeSession extends ChangeNotifier {
 
   /// Plays one pitch for checking an edit.
   Future<void> audition(int pitch, {bool piano = false}) => _guard(() async {
+    await stopPreview();
     await transport.stop();
     await channel.invokeMethod<void>('play', {'events': [
       {'pitch': pitch, 'start': 0, 'duration': 1000, 'piano': piano, 'gain': 0.7, 'legato': false},

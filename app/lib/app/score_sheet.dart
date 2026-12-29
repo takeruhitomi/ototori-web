@@ -1,8 +1,10 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../omr_symbols.dart';
 import '../score.dart';
 import 'bar_model.dart';
+import 'direct_editor_overlay.dart';
 import 'practice_session.dart';
 import 'theme.dart';
 
@@ -109,14 +111,31 @@ double? _beat(Object? v) {
 /// The original score as a continuous, zoomable column of pages.
 ///
 /// The current bar is highlighted with a moving playhead, the view follows
-/// playback, and tapping a bar moves playback there.
+/// playback, and tapping a bar moves playback there. In [editMode] the view
+/// zooms to [editMeasure] and its notes are edited on the page.
 class ScoreSheet extends StatefulWidget {
-  const ScoreSheet({super.key, required this.session, this.onEditBar, this.showNotes = true});
+  const ScoreSheet({super.key, required this.session, this.onEditBar, this.showNotes = true,
+    this.editMode = false, this.editMeasure, this.editSelection, this.addNoteMode = false, this.dimOriginalInEdit = true,
+    this.onSelectEditMeasure, this.onSelectNote, this.onDropPitch, this.onDropDuration, this.onAddNoteAt, this.onPreviewPitch});
   final PracticeSession session;
   /// Draw the recognized note heads over the original.
   final bool showNotes;
   /// Long press on a bar: open it for editing.
   final ValueChanged<int>? onEditBar;
+  final bool editMode;
+  final int? editMeasure;
+  final Selection? editSelection;
+  /// A tap on the staff adds a note there.
+  final bool addNoteMode;
+  final bool dimOriginalInEdit;
+  /// A tap on another bar while editing.
+  final ValueChanged<int>? onSelectEditMeasure;
+  final void Function(int staff, int event, int pitch)? onSelectNote;
+  final void Function(Selection sel, int step)? onDropPitch;
+  final void Function(Selection sel, BeatFraction duration)? onDropDuration;
+  /// [pagePos] is where the new note head goes (page pixels).
+  final void Function(int staff, BeatFraction beat, int step, Offset pagePos)? onAddNoteAt;
+  final void Function(int sounding, bool piano)? onPreviewPitch;
   @override
   State<ScoreSheet> createState() => _ScoreSheetState();
 }
@@ -144,6 +163,21 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
   ScoreDocument? _marksScore;
   Map? _marksLayout;
   int _marksRevision = -1;
+  EditScene? _scene;
+  Object? _sceneKey;
+  /// The zoom to the edited bar (or back) waits for the next layout.
+  bool _zoomPending = false, _unzoomPending = false;
+  int _zoomedCount = -1;
+
+  /// The edited bar's geometry, rebuilt only when it changes.
+  EditScene? get scene {
+    final score = session.score;
+    final m = widget.editMeasure;
+    if (!widget.editMode || score == null || m == null) return null;
+    final key = (identityHashCode(score), score.revision, m, identityHashCode(session.layout));
+    if (key != _sceneKey) { _sceneKey = key; _scene = EditScene.of(score, session.layout, m); }
+    return _scene;
+  }
 
   /// Recognized heads by page, rebuilt only when the score changes.
   Map<int, List<NoteMark>> get marks {
@@ -166,6 +200,8 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
     session.addListener(_sessionChanged);
     _transform.addListener(_transformChanged);
     _scroll.addListener(() { if (_scrollAnimation != null) _transform.value = _scrollAnimation!.value; });
+    _zoomPending = widget.editMode;
+    _zoomedCount = session.measureCount;
   }
 
   @override
@@ -175,6 +211,14 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
       oldWidget.session.removeListener(_sessionChanged);
       session.addListener(_sessionChanged);
     }
+    final count = session.measureCount;
+    if (widget.editMode) {
+      // Also after bars were split or joined: the edited bar moved.
+      if (!oldWidget.editMode || oldWidget.editMeasure != widget.editMeasure || count != _zoomedCount) _zoomPending = true;
+    } else if (oldWidget.editMode) {
+      _zoomPending = false; _unzoomPending = true;
+    }
+    _zoomedCount = count;
   }
 
   @override
@@ -224,7 +268,7 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
   void _sessionChanged() {
     if (!mounted) return;
     if (session.sourceHash != _hash) { setState(_resetForScore); }
-    _follow();
+    if (!widget.editMode) _follow();
   }
 
   void _transformChanged() {
@@ -294,6 +338,91 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
     if (MediaQuery.of(context).disableAnimations) { _transform.value = end; } else { _scroll.forward(from: 0); }
   }
 
+  void _animateTo(Matrix4 end) {
+    _scroll.stop();
+    _scrollAnimation = Matrix4Tween(begin: _transform.value.clone(), end: end)
+      .animate(CurvedAnimation(parent: _scroll, curve: Curves.easeInOutCubic));
+    if (MediaQuery.of(context).disableAnimations) { _transform.value = end; } else { _scroll.forward(from: 0); }
+  }
+
+  /// The edited bar with a little of its neighbors, as large as fits the width.
+  void _zoomToBar() {
+    final scene = this.scene;
+    if (scene == null || _viewport.isEmpty) return;
+    final page = scene.view.page;
+    final width = _viewport.width - 16, height = _pageHeight(page);
+    final box = boxes[page]?.where((b) => b.measure == widget.editMeasure).firstOrNull;
+    final left = 8 + scene.x0 / scene.view.pageWidth * width, right = 8 + scene.x1 / scene.view.pageWidth * width;
+    final top = _pageTop(page) + (box == null ? scene.top / scene.view.pageHeight : box.system.top) * height;
+    final bottom = _pageTop(page) + (box == null ? scene.bottom / scene.view.pageHeight : box.system.bottom) * height;
+    // On wide screens filling the width would blow a staff space past what helps.
+    final space = 2 * scene.staves.first.lines.half(scene.x0) / scene.view.pageWidth * width;
+    final scale = math.min(_viewport.width * 0.88 / ((right - left) * 1.2), 28 / space).clamp(1.2, 5.0);
+    var x = _viewport.width / 2 - (left + right) / 2 * scale;
+    var y = _viewport.height / 2 - (top + bottom) / 2 * scale;
+    // A system taller than the view starts at its top, or at the chosen staff.
+    if ((bottom - top) * scale > _viewport.height) {
+      y = 8 - top * scale;
+      final anchor = scene.anchorOf(widget.editSelection);
+      if (anchor != null) {
+        final at = _pageTop(page) + anchor.dy / scene.view.pageHeight * height;
+        y = _viewport.height / 2 - at * scale;
+      }
+    }
+    x = x.clamp(math.min(0.0, _viewport.width - _viewport.width * scale), 0.0);
+    y = y.clamp(math.min(0.0, _viewport.height - _contentHeight * scale), 0.0);
+    _animateTo(Matrix4.diagonal3Values(scale, scale, 1)..setTranslationRaw(x, y, 0));
+  }
+
+  void _unzoom() {
+    _scroll.stop();
+    _transform.value = Matrix4.identity();
+    _detached = false;
+    _follow(force: true);
+  }
+
+  /// A tap while editing: a note of the edited bar, a new note, or another bar.
+  void _onEditTap(int page, Offset local, Size size) {
+    final scene = this.scene;
+    final score = session.score;
+    if (scene != null && score != null && page == scene.view.page) {
+      final k = size.width / scene.view.pageWidth;
+      final p = Offset(local.dx / k, local.dy / size.height * scene.view.pageHeight);
+      if (scene.contains(p)) {
+        final reach = 22 / _transform.value.getMaxScaleOnAxis() / k;
+        final note = scene.noteAt(p, reach);
+        if (widget.addNoteMode) {
+          final target = scene.addTarget(p);
+          if (target == null) return;
+          final st = scene.staffOf(target.staff)!;
+          final existing = scene.eventOf(note);
+          // A tap on a printed note of that very line chooses it.
+          final same = note != null && note.staff == target.staff && existing != null && !existing.rest &&
+            existing.heads.any((h) => h.pitch == note.pitch && st.lines.stepAt(h.y, h.x, st.bar.bottomStep) == target.step &&
+              (h.x - p.dx).abs() < 3 * st.lines.half(h.x));
+          if (!same) {
+            HapticFeedback.selectionClick();
+            widget.onAddNoteAt?.call(target.staff, target.beat, target.step, target.head);
+            return;
+          }
+        }
+        if (note == null) return;
+        HapticFeedback.selectionClick();
+        widget.onSelectNote?.call(note.staff, note.event, note.pitch);
+        final event = scene.eventOf(note);
+        if (event != null && !event.rest) {
+          widget.onPreviewPitch?.call(event.pitches[note.pitch], '${score.staves[note.staff]['role']}'.startsWith('piano'));
+        }
+        return;
+      }
+    }
+    final hit = _hit(page, local, size);
+    if (hit != null && hit.measure != widget.editMeasure) {
+      HapticFeedback.selectionClick();
+      widget.onSelectEditMeasure?.call(hit.measure);
+    }
+  }
+
   BarBox? _hit(int page, Offset local, Size size) {
     final point = Offset(local.dx / size.width, local.dy / size.height);
     final candidates = boxes[page] ?? const [];
@@ -317,6 +446,7 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
   }
 
   void _onTap(int page, Offset local, Size size) {
+    if (widget.editMode) return _onEditTap(page, local, size);
     final hit = _hit(page, local, size);
     if (hit == null) {
       if ((boxes[page] ?? const []).isEmpty) session.notice('このページには段の位置情報がありません。下の再生バーで移動してください。');
@@ -332,10 +462,18 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
     final c = OtotoriColors.of(context);
     return LayoutBuilder(builder: (context, constraints) {
       final size = Size(constraints.maxWidth, constraints.maxHeight);
+      final editing = widget.editMode;
       if (size != _viewport) {
         _viewport = size;
-        WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted) { _ensureLoaded(); _follow(force: true); } });
+        if (editing) _zoomPending = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted) { _ensureLoaded(); if (!widget.editMode) _follow(force: true); } });
       }
+      if (_zoomPending || _unzoomPending) {
+        final zoom = _zoomPending;
+        _zoomPending = false; _unzoomPending = false;
+        WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted) { zoom ? _zoomToBar() : _unzoom(); } });
+      }
+      final scene = this.scene;
       final current = session.currentMeasure;
       final loopBars = session.loop && session.plan != null
         ? {for (var i = session.loopFrom; i <= session.loopTo && i < session.plan!.order.length; i++) session.plan!.order[i]}
@@ -344,11 +482,11 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
         Positioned.fill(child: InteractiveViewer(
           transformationController: _transform,
           constrained: false,
-          minScale: 1, maxScale: 4,
+          minScale: 1, maxScale: 6,
           boundaryMargin: EdgeInsets.zero,
           onInteractionStart: (_) {
             _scroll.stop();
-            if (session.playing && session.follow) setState(() => _detached = true);
+            if (!editing && session.playing && session.follow) setState(() => _detached = true);
           },
           child: SizedBox(width: size.width, height: _contentHeight, child: Column(children: [
             for (var p = 1; p <= _pages; p++) ...[
@@ -358,11 +496,15 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
                 child: _Page(
                   image: _images[p], error: _errors[p], cacheWidth: (size.width * MediaQuery.devicePixelRatioOf(context)).round(),
                   boxes: boxes[p] ?? const [], current: current,
-                  marks: widget.showNotes ? marks[p] ?? const [] : const [], fraction: session.barFraction,
-                  showPlayhead: session.prepared, loopBars: loopBars,
+                  marks: widget.showNotes && !editing ? marks[p] ?? const [] : const [], fraction: session.barFraction,
+                  showPlayhead: session.prepared, loopBars: loopBars, editing: editing,
+                  overlay: scene == null || scene.view.page != p ? null : DirectEditOverlay(score: session.score!, scene: scene,
+                    selection: widget.editSelection, transform: _transform, dim: widget.dimOriginalInEdit,
+                    playhead: session.prepared && current == widget.editMeasure ? session.barFraction : null,
+                    onDropPitch: widget.onDropPitch, onDropDuration: widget.onDropDuration, onPreviewPitch: widget.onPreviewPitch),
                   onRetry: () => setState(() { _errors.remove(p); _ensureLoaded(); }),
                   onTap: (local, s) => _onTap(p, local, s),
-                  onLongPress: (local, s) => _onLongPress(p, local, s)),
+                  onLongPress: editing ? null : (local, s) => _onLongPress(p, local, s)),
               )),
             ],
           ])),
@@ -373,7 +515,7 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
             border: Border.all(color: c.separator)),
           child: Text('$_visiblePage / $_pages', style: Theme.of(context).textTheme.labelMedium),
         ))),
-        if (_detached && session.follow) Positioned(bottom: 12, left: 0, right: 0, child: Center(child: FilledButton.icon(
+        if (!editing && _detached && session.follow) Positioned(bottom: 12, left: 0, right: 0, child: Center(child: FilledButton.icon(
           style: FilledButton.styleFrom(minimumSize: const Size(44, 40), shape: const StadiumBorder()),
           onPressed: () { setState(() => _detached = false); _follow(force: true); },
           icon: const Icon(Icons.my_location_rounded, size: 18), label: const Text('再生位置に戻る')))),
@@ -385,7 +527,7 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
 class _Page extends StatelessWidget {
   const _Page({required this.image, required this.error, required this.cacheWidth, required this.boxes, required this.marks,
     required this.current, required this.fraction, required this.showPlayhead, required this.loopBars,
-    required this.onRetry, required this.onTap, required this.onLongPress});
+    required this.onRetry, required this.onTap, required this.onLongPress, this.editing = false, this.overlay});
   final Uint8List? image;
   final String? error;
   final int cacheWidth;
@@ -397,7 +539,10 @@ class _Page extends StatelessWidget {
   final Set<int> loopBars;
   final VoidCallback onRetry;
   final void Function(Offset local, Size size) onTap;
-  final void Function(Offset local, Size size) onLongPress;
+  final void Function(Offset local, Size size)? onLongPress;
+  /// The bar highlight and playhead give way to the editor's own drawing.
+  final bool editing;
+  final Widget? overlay;
 
   @override
   Widget build(BuildContext context) {
@@ -405,7 +550,7 @@ class _Page extends StatelessWidget {
     return LayoutBuilder(builder: (context, box) => GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTapUp: (d) => onTap(d.localPosition, box.biggest),
-      onLongPressStart: (d) => onLongPress(d.localPosition, box.biggest),
+      onLongPressStart: onLongPress == null ? null : (d) => onLongPress!(d.localPosition, box.biggest),
       child: DecoratedBox(
         decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(4),
           boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.08), blurRadius: 6, offset: const Offset(0, 1))]),
@@ -421,12 +566,13 @@ class _Page extends StatelessWidget {
           // The original a little lighter, so the drawn notes read against it.
           if (image != null && marks.isNotEmpty) const IgnorePointer(child: ColoredBox(color: Color(0x59FFFFFF))),
           if (image != null && marks.isNotEmpty) IgnorePointer(child: RepaintBoundary(child: CustomPaint(painter: _NotePainter(marks)))),
-          IgnorePointer(child: CustomPaint(painter: _BarPainter(boxes: boxes, current: current, fraction: fraction,
+          if (!editing) IgnorePointer(child: CustomPaint(painter: _BarPainter(boxes: boxes, current: current, fraction: fraction,
             showPlayhead: showPlayhead, loopBars: loopBars, attention: c.attention,
             markFill: c.markFill, markLine: c.markLine, playhead: c.playhead))),
           // Above the bar highlight: what sounds now.
           if (image != null && marks.isNotEmpty) IgnorePointer(child: CustomPaint(
             painter: _ActivePainter(marks: marks, measure: current, fraction: fraction, color: c.playhead))),
+          if (overlay != null) overlay!,
         ]),
       ),
     ));
