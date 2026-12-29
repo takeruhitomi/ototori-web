@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'conversion.dart';
 import 'scope.dart';
@@ -36,7 +37,7 @@ class _ConvertTabState extends State<ConvertTab> {
           if (conv.modelsReady == false) SliverToBoxAdapter(child: GroupedSection(children: [
             ListTile(leading: Icon(Icons.error_outline_rounded, color: c.attention),
               title: const Text('認識モデルを準備できませんでした'),
-              subtitle: const Text('アプリを入れ直すと直ることがあります。'),
+              subtitle: const Text(kIsWeb ? 'ページを再読み込みすると直ることがあります。' : 'アプリを入れ直すと直ることがあります。'),
               trailing: TextButton(onPressed: conv.checkModels, child: const Text('再確認'))),
           ])),
           SliverToBoxAdapter(child: _Step(number: 1, title: '楽譜')),

@@ -219,6 +219,7 @@ export async function saveProject(id, text) {
     await done(projectScores.put(score, key));
     await done(projects.put(meta, key));
   });
+  unsavedImports.delete(parsed.meta?.source_hash);
   return key;
 }
 
@@ -275,7 +276,7 @@ export async function saveConversion(id, text) {
   const data = validateConversion(text);
   const key = id ?? crypto.randomUUID();
   conversionId(key);
-  return transaction(['conversions'], 'readwrite', async ({ conversions }) => {
+  await transaction(['conversions'], 'readwrite', async ({ conversions }) => {
     if (id != null) {
       const previous = await done(conversions.get(id));
       if (previous === undefined) throw new Error('変換ジョブが見つかりません。');
@@ -284,8 +285,9 @@ export async function saveConversion(id, text) {
     }
     data.updated = Date.now();
     await done(conversions.put({ text: JSON.stringify(data), modified: data.updated }, key));
-    return key;
   });
+  unsavedImports.delete(data.settings.source_hash);
+  return key;
 }
 
 export async function loadConversion(id) {
@@ -332,6 +334,10 @@ export async function listConversions() {
 
 const pdfId = (hash) => { require(typeof hash === 'string' && HASH.test(hash), 'Invalid PDF source id'); return hash; };
 
+// PDFs imported by this page that no saved score or job refers to yet (the
+// conversion list holds picked files only in memory): cleanup keeps them.
+const unsavedImports = new Set();
+
 /** Stores the bytes as imported and returns their SHA-256 (the source id). */
 export async function importPdf(data) {
   const bytes = bytesOf(data);
@@ -339,6 +345,7 @@ export async function importPdf(data) {
   const hash = await sha256Hex(bytes);
   // Content-addressed: an existing entry already holds these exact bytes.
   const copy = bytes.slice().buffer;
+  unsavedImports.add(hash);
   await transaction(['pdfs'], 'readwrite', async ({ pdfs }) => {
     if ((await done(pdfs.count(hash))) > 0) return;
     await done(pdfs.put({ bytes: copy, size: copy.byteLength, added: Date.now() }, hash));
@@ -423,5 +430,92 @@ export async function listRecognition(hash, dpi) {
   return transaction(['recognition'], 'readonly', async ({ recognition }) => {
     const [keys, values] = await Promise.all([done(recognition.getAllKeys(range)), done(recognition.getAll(range))]);
     return keys.map((key, i) => ({ page: key[3], data: values[i] }));
+  });
+}
+
+// ---------------------------------------------------------------- storage summary and orphan cleanup
+
+/**
+ * meta.source_hash of a stored score, or settings.source_hash of an unfinished
+ * job (section 'meta' / 'settings'). Finished jobs (status === 'complete') do
+ * not pin a PDF after its saved score is deleted. An unreadable text is kept
+ * by the app, so every hash it mentions counts as referenced.
+ */
+export function referencedHashes(text, section) {
+  if (typeof text !== 'string') return [];
+  try {
+    const parsed = JSON.parse(text);
+    if (section === 'settings' && parsed?.status === 'complete') return [];
+    const hash = parsed?.[section]?.source_hash;
+    return typeof hash === 'string' ? [hash] : [];
+  } catch {
+    return text.match(/[0-9a-f]{64}/g) ?? [];
+  }
+}
+
+/**
+ * The PDFs and recognition cache keys ([namespace, hash, dpi, page]) that no
+ * score or job refers to.
+ */
+export function findOrphanHashes(referenced, pdfHashes, recognitionKeys) {
+  const keep = new Set(referenced);
+  return {
+    pdfs: [...pdfHashes].filter((hash) => !keep.has(hash)),
+    recognitionKeys: [...recognitionKeys].filter((key) => !keep.has(key[1])),
+  };
+}
+
+async function findOrphans({ projectScores, conversions, pdfs, recognition }) {
+  const [scores, jobs, pdfHashes, recognitionKeys] = await Promise.all([
+    done(projectScores.getAll()), done(conversions.getAll()), done(pdfs.getAllKeys()), done(recognition.getAllKeys()),
+  ]);
+  const referenced = [
+    ...scores.flatMap((text) => referencedHashes(text, 'meta')),
+    ...jobs.flatMap((job) => referencedHashes(job?.text, 'settings')),
+    ...unsavedImports,
+  ];
+  return { ...findOrphanHashes(referenced, pdfHashes, recognitionKeys), recognitionCount: recognitionKeys.length };
+}
+
+/** Total of the stored PDF sizes, one record in memory at a time. */
+const pdfTotalBytes = (pdfs) => new Promise((resolve, reject) => {
+  let total = 0;
+  const request = pdfs.openCursor();
+  request.onerror = () => reject(request.error);
+  request.onsuccess = () => {
+    const cursor = request.result;
+    if (!cursor) { resolve(total); return; }
+    total += cursor.value?.size ?? cursor.value?.bytes?.byteLength ?? 0;
+    cursor.continue();
+  };
+});
+
+export async function storageSummary() {
+  const summary = await transaction(['projects', 'projectScores', 'conversions', 'pdfs', 'recognition'], 'readonly', async (stores) => {
+    const [orphans, projects, conversions, pdfs, pdfBytesTotal] = await Promise.all([
+      findOrphans(stores), done(stores.projects.count()), done(stores.conversions.count()),
+      done(stores.pdfs.count()), pdfTotalBytes(stores.pdfs),
+    ]);
+    return {
+      projects, conversions, pdfs, pdfBytes: pdfBytesTotal,
+      recognitionPages: orphans.recognitionCount,
+      orphanPdfs: orphans.pdfs.length,
+      orphanRecognitionPages: orphans.recognitionKeys.length,
+    };
+  });
+  let estimate = null;
+  try { estimate = await globalThis.navigator?.storage?.estimate?.(); } catch { /* not available */ }
+  return { ...summary, quotaBytes: estimate?.quota ?? null, usageBytes: estimate?.usage ?? null };
+}
+
+/** Deletes the PDFs and recognition pages that nothing refers to. */
+export async function cleanupOrphans() {
+  return transaction(['projectScores', 'conversions', 'pdfs', 'recognition'], 'readwrite', async (stores) => {
+    const orphans = await findOrphans(stores);
+    await Promise.all([
+      ...orphans.pdfs.map((hash) => done(stores.pdfs.delete(hash))),
+      ...orphans.recognitionKeys.map((key) => done(stores.recognition.delete(key))),
+    ]);
+    return { removedPdfs: orphans.pdfs.length, removedRecognitionPages: orphans.recognitionKeys.length };
   });
 }

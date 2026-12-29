@@ -56,7 +56,20 @@ async function recognizeOne(hash, index, dpi, cancelled, label) {
   return engine.recognizePageData({ rgba: image.rgba, srcWidth: image.width, srcHeight: image.height, cancelled,
     onProgress: (stage, done, total) => showProgress(stage === 'segment'
       ? `${label}・五線と記号の位置を探しています ${done} / ${total}`
+      : stage === 'piano' ? `${label}・ピアノの段を読み直しています ${done} / ${total}`
       : `${label}・五線を読み取っています ${done} / ${total}`, total > 0 ? done / total : 0) });
+}
+
+/** The cached page at the current layout version, or null when it has to be recognised again. */
+function upgradeCached(hash, page, dpi, cached, label, cancelled) {
+  return engine.upgradeCachedPage(cached, {
+    cancelled,
+    render: () => {
+      showProgress(`${label}・音符の位置を更新しています`, 0);
+      return pdfSource.renderForRecognition(hash, page, dpi);
+    },
+    write: (data) => storage.writeRecognition(hash, page, dpi, data),
+  });
 }
 
 /** Single page (the Dart pass that assembles a converted score reads every page this way). */
@@ -65,7 +78,14 @@ export async function recognizePage(page, dpi) {
   const hash = pdfSource.currentHash();
   if (!hash) throw new Error('PDFを選択してください。');
   const cached = await storage.readRecognition(hash, page, dpi);
-  if (cached) return cached;
+  if (cached) {
+    if (!engine.needsRelayout(cached)) return cached;
+    // No models involved, so this also works while a job is running.
+    try {
+      const upgraded = await upgradeCached(hash, page, dpi, cached, `${page + 1}ページ`);
+      if (upgraded) return upgraded;
+    } finally { if (!run && !single) hideProgress(); }
+  }
   if (run) throw new Error('保存した変換ジョブが実行中です。');
   if (single) throw new Error('別の認識が実行中です。');
   single = true;
@@ -96,13 +116,16 @@ async function execute(token) {
     const completed = new Set();
     await persist(token.id, data, 'running', completed);
     if (await pdfSource.pageCount(hash) !== count) throw new Error('PDF のページ数が保存設定と一致しません。');
+    const cancelled = () => token.cancelled;
     const missing = [];
     for (const index of selected) {
-      if (await storage.readRecognition(hash, index, dpi)) completed.add(index); else missing.push(index);
+      if (token.cancelled) throw cancelledError();
+      const cached = await storage.readRecognition(hash, index, dpi);
+      if (cached && await upgradeCached(hash, index, dpi, cached, `${index + 1} / ${count} ページ`, cancelled)) completed.add(index);
+      else missing.push(index);
     }
     if (completed.size) await persist(token.id, data, 'running', completed);
     if (missing.length) await ensureModels();
-    const cancelled = () => token.cancelled;
     for (const index of missing) {
       if (token.cancelled) throw cancelledError();
       const output = await recognizeOne(hash, index, dpi, cancelled, `${index + 1} / ${count} ページ`);

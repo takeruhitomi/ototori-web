@@ -19,6 +19,14 @@ function cancelledError() {
   return e;
 }
 
+// After a WASM abort or an allocation failure the session cannot be trusted:
+// the pool is torn down and the main thread decodes instead.
+function isFatal(err) {
+  if (err?.name === 'Cancelled') return false;
+  return err instanceof RangeError || (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) ||
+    /abort|out of memory|memory access|allocation|bad_alloc/i.test(String(err?.message ?? err));
+}
+
 function dispose(tensor) {
   try { tensor?.dispose?.(); } catch (e) { /* ignore */ }
 }
@@ -98,9 +106,8 @@ async function handleDecode(msg) {
       let out;
       try {
         out = await session.run(feeds);
-      } catch (err) {
+      } finally {
         for (const t of stepTensors) dispose(t);
-        throw err;
       }
       steps++;
       const rhythmVal = argmax(out.out_rhythms.data);
@@ -119,7 +126,6 @@ async function handleDecode(msg) {
       for (let i = 0; i < 32; i++) nextCache.push(out['cache_out' + i]);
       for (let i = 0; i < 32; i++) dispose(cache[i]);
       cache = nextCache;
-      for (const t of stepTensors) dispose(t);
       for (const name of ['out_rhythms', 'out_pitchs', 'out_lifts', 'out_positions',
         'out_articulations', 'out_slurs', 'attention']) dispose(out[name]);
       rhythm = rhythmVal; pitch = pitchVal; lift = liftVal;
@@ -151,7 +157,7 @@ self.onmessage = async (e) => {
       self.postMessage({ type: 'result', id: msg.id, ...result });
     } catch (err) {
       self.postMessage({
-        type: 'error', id: msg.id, name: err?.name || '', message: String(err?.stack || err),
+        type: 'error', id: msg.id, name: err?.name || '', message: String(err?.stack || err), fatal: isFatal(err),
       });
     }
   }

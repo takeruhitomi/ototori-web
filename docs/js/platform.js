@@ -15,6 +15,9 @@ import * as files from './files.js';
 import * as audio from './audio.js';
 import * as pdfSource from './pdf-source.js';
 import * as conversion from './conversion.js';
+import * as engine from './omr-engine.js';
+
+files.installSongDropHandler();
 
 class PlatformError extends Error {
   constructor(code, message) { super(message); this.code = code; }
@@ -43,6 +46,12 @@ const handlers = {
     importModels: () => false, // the browser downloads the models itself
     cancel: ({ jobId }) => { conversion.cancel(jobId); return null; },
     recognizePage: guarded('recognition', '認識を完了できません', ({ page, dpi }) => conversion.recognizePage(page, dpi)),
+    runtimeInfo: guarded('models', '認識モデルの状態を確認できません', () => engine.getRuntimeInfo()),
+    clearModelCache: guarded('models', 'モデルキャッシュを削除できません', async () => {
+      if (conversion.busy()) fail('models', '認識の実行中はモデルキャッシュを削除できません。');
+      await engine.clearModelCache();
+      return true;
+    }),
   },
   'jp.choiromr.mobile/score': {
     setGestureExclusion: () => null,
@@ -65,7 +74,16 @@ const handlers = {
     listProjects: guarded('project', '楽譜の保存・読み込みに失敗しました', () => storage.listProjects()),
     loadProject: guarded('project', '楽譜の保存・読み込みに失敗しました', ({ id }) => storage.loadProject(id)),
     saveProject: guarded('project', '楽譜の保存・読み込みに失敗しました', ({ id, text }) => storage.saveProject(id ?? null, text)),
-    deleteProject: guarded('project', '楽譜の保存・読み込みに失敗しました', ({ id }) => storage.deleteProject(id)),
+    deleteProject: guarded('project', '楽譜の保存・読み込みに失敗しました', async ({ id }) => {
+      const existed = await storage.deleteProject(id);
+      if (!conversion.busy()) storage.cleanupOrphans().catch((e) => console.warn('cleanupOrphans', e));
+      return existed;
+    }),
+    storageSummary: guarded('storage', '保存状況を確認できません', () => storage.storageSummary()),
+    cleanupStorage: guarded('storage', '保存データを整理できません', () => {
+      if (conversion.busy()) fail('storage', '認識の実行中は保存データを整理できません。');
+      return storage.cleanupOrphans();
+    }),
     pick: guarded('open', '楽譜を開けません', () => files.pickScoreJson()),
     save: guarded('save', '保存できません', ({ text, name }) => files.saveExport('json', text, name)),
     saveMidi: guarded('save', '保存できません', ({ bytes, name }) => files.saveExport('midi', bytes, name)),

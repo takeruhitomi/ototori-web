@@ -613,6 +613,29 @@ export async function receiveSongFile(file) {
   notifyIncoming();
 }
 
+const SONG_FILE = /\.(ototori|zip)$/i;
+// While dragging, only the MIME type is visible: unknown or ZIP may be a song file.
+const SONG_TYPES = ['', 'application/zip', 'application/x-zip-compressed', 'application/octet-stream'];
+let dropInstalled = false;
+
+/** Song files dropped onto the page arrive like ones opened with the picker. */
+export function installSongDropHandler() {
+  if (typeof window === 'undefined' || dropInstalled) return;
+  dropInstalled = true;
+  window.addEventListener('dragover', (event) => {
+    const items = Array.from(event.dataTransfer?.items ?? []);
+    if (event.defaultPrevented || !items.some((i) => i.kind === 'file' && SONG_TYPES.includes(i.type))) return;
+    event.preventDefault(); // without this no drop event follows
+    event.dataTransfer.dropEffect = 'copy';
+  });
+  window.addEventListener('drop', (event) => {
+    const file = Array.from(event.dataTransfer?.files ?? []).find((f) => SONG_FILE.test(f.name));
+    if (!file || event.defaultPrevented) return;
+    event.preventDefault();
+    receiveSongFile(file);
+  });
+}
+
 /** Picker entry point for received song files: true when a file was chosen. */
 export async function openSongFile() {
   const [file] = await pickFiles({ accept: ARCHIVE_ACCEPT });

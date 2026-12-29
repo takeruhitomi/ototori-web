@@ -164,7 +164,12 @@ class ConversionController extends ChangeNotifier {
     if (running) return;
     final problem = validate();
     if (problem != null) { _notice(problem); return; }
-    if (!await omr.modelsReady()) { modelsReady = false; _changed(); _notice('認識モデルを準備できませんでした。アプリを入れ直してください。'); return; }
+    if (!await omr.modelsReady()) {
+      modelsReady = false;
+      _changed();
+      _notice(kIsWeb ? '認識モデルを準備できませんでした。ページを再読み込みしてください。' : '認識モデルを準備できませんでした。アプリを入れ直してください。');
+      return;
+    }
     running = true; cancelRequested = false; _changed();
     try {
       final queue = items.where((i) => i.status == ItemStatus.waiting).toList();

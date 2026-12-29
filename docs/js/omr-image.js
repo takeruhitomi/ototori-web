@@ -358,4 +358,4 @@ function inkMask(gray, width, height) {
   return mask;
 }
 
-export { clahe, resizeLinear, fittedSize, pageX, canvasOf, canvasFor, prepareStaff, inkMask, rint };
+export { clahe, resizeLinear, fittedSize, pageX, crop, canvasOf, canvasFor, prepareStaff, inkMask, rint };

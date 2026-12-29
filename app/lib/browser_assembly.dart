@@ -151,14 +151,34 @@ List<List<OmrSymbol>> _timedSystem(List<RecognizedStaffSymbols> members, (int, i
   if (!grandStaffTimingEnabled || pair == null || malformed) return tokens;
   final (ri, li) = pair;
   if (ri >= tokens.length || li >= tokens.length) return tokens;
+  final lines = members[ri].lines;
+  final space = lines.length == 5 ? (lines.last - lines.first) / 4 : 0.0;
+  if (space <= 0) return tokens;
+  final (joint, jointBars) = _jointSystem(tokens, ri, li, space);
+  final (anchored, anchoredBars) = _anchored(joint, [ri, li], space);
+  // A bar both passes re-timed is reported once, by the pass that decided it.
+  String bars(Iterable<int> list) => list.map((k) => k + 1).join('・');
+  final jointOnly = jointBars.where((k) => !anchoredBars.contains(k));
+  if (jointOnly.isNotEmpty) warnings.add('$label: ピアノ${bars(jointOnly)}小節目を両手の位置で拍を合わせました。');
+  if (anchoredBars.isNotEmpty) {
+    warnings.add('$label: ピアノ${bars(anchoredBars)}小節目をほかのパートの位置に合わせて拍を直しました。');
+  }
+  return anchored;
+}
+
+/// Bars whose hands do not fill them, read as one grand staff. Returns the
+/// tokens and the re-timed bars.
+(List<List<OmrSymbol>>, List<int>) _jointSystem(List<List<OmrSymbol>> tokens, int ri, int li, double space) {
   final List<List<BeatFraction?>> sums;
   try {
     sums = [for (final t in tokens) barSums(t)];
   } on FormatException {
-    return tokens;
+    return (tokens, const []);
+  } on ArgumentError {
+    return (tokens, const []);
   }
   final bars = sums[ri].length;
-  if (sums[li].length != bars) return tokens;
+  if (sums[li].length != bars) return (tokens, const []);
   final voices = [for (var i = 0; i < tokens.length; i++) if (i != ri && i != li && sums[i].length == bars) sums[i]];
   final lengths = <BeatFraction?>[];
   if (voices.isNotEmpty) {
@@ -169,13 +189,41 @@ List<List<OmrSymbol>> _timedSystem(List<RecognizedStaffSymbols> members, (int, i
     final agreed = _majority([for (var k = 0; k < bars; k++) if (sums[ri][k] == sums[li][k]) sums[ri][k]], minCount: 2);
     lengths.addAll(List.filled(bars, agreed));
   }
-  final lines = members[ri].lines;
-  final space = lines.length == 5 ? (lines.last - lines.first) / 4 : 0.0;
-  if (space <= 0) return tokens;
-  final timed = alignGrandStaff(tokens[ri], tokens[li], lengths, 1.2 * space);
-  if (timed == null) return tokens;
-  warnings.add('$label: ピアノ${timed.changedBars.map((k) => k + 1).join('・')}小節目を両手の位置で拍を合わせました。');
-  return [for (var i = 0; i < tokens.length; i++) i == ri ? timed.right : i == li ? timed.left : tokens[i]];
+  final GrandStaffTiming? timed;
+  try {
+    timed = alignGrandStaff(tokens[ri], tokens[li], lengths, 1.2 * space);
+  } on ArgumentError {
+    return (tokens, const []);
+  }
+  if (timed == null) return (tokens, const []);
+  final right = timed.right, left = timed.left;
+  return ([for (var i = 0; i < tokens.length; i++) i == ri ? right : i == li ? left : tokens[i]], timed.changedBars);
+}
+
+/// Piano bars still broken are placed against the positions of the other
+/// staves. Returns the tokens and the re-timed bars.
+(List<List<OmrSymbol>>, List<int>) _anchored(List<List<OmrSymbol>> tokens, List<int> piano, double space) {
+  final AnchoredStaves out;
+  try {
+    out = alignToAnchors(tokens, piano, space);
+  } on FormatException {
+    return (tokens, const []);
+  } on ArgumentError {
+    return (tokens, const []);
+  }
+  final changed = <int>{};
+  for (final MapEntry(key: i, value: bars) in out.barsByStaff.entries) {
+    // Never trade a readable staff for one the assembler rejects.
+    try {
+      staffFromSymbols(out.staves[i]);
+      changed.addAll(bars);
+    } on FormatException {
+      out.staves[i] = tokens[i];
+    } on ArgumentError {
+      out.staves[i] = tokens[i];
+    }
+  }
+  return (out.staves, changed.toList()..sort());
 }
 
 class BrowserAssemblyResult {

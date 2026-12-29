@@ -12,10 +12,11 @@
  * to keep mobile memory bounded and the UI unblocked.
  */
 import { detectStaves, restoreLeft } from './omr-geometry.js';
-import { clahe, resizeLinear, pageX, prepareStaff, canvasFor, inkMask } from './omr-image.js';
+import { clahe, resizeLinear, pageX, prepareStaff, canvasFor, canvasOf, crop, inkMask } from './omr-image.js';
 import { analyze, systemToMap } from './omr-layout.js';
 import { place, placeToList } from './omr-placement.js';
 import { corroboratedEnds, measureCount } from './omr-evidence.js';
+import { findBrokenPianoSystems, grandCropBounds, splitGrandStaffAutoT, mergeGrandPianoHand } from './omr-grand-piano.js';
 
 const ORT_VERSION = '1.31.1';
 const ORT_BASE = new URL('../vendor/onnxruntime-web/', import.meta.url).href;
@@ -42,7 +43,13 @@ const isMobile = isIOS || /Android|Mobile/i.test(nav.userAgent || '');
  */
 export const LAYOUT_VERSION = 5;
 
+/** Version of the grand-staff piano fallback, stored in a recognised page's layout. */
+export const GRAND_PIANO_VERSION = 1;
+
+const WASM_BUILD = 'ort.wasm.min.mjs';
+
 let ort = null;
+let ortBuild = null;
 // {seg: {key, name, session, ep}, enc: {...}, dec, pool, info}
 let sessions = null;
 let vocabulary = null;
@@ -67,12 +74,19 @@ export function modelsReady() { return true; }
 
 export function isLoaded() { return sessions != null; }
 
-async function fetchModel(name, onBytes) {
-  const url = new URL('../models/' + name, import.meta.url).href;
-  let cache = null;
-  try { cache = await caches.open(MODEL_CACHE); } catch (e) { cache = null; }
-  const cached = cache ? await cache.match(url) : null;
-  if (cached) { const buf = await cached.arrayBuffer(); onBytes(buf.byteLength, true); return buf; }
+const modelUrl = (name) => new URL('../models/' + name, import.meta.url).href;
+
+async function openModelCache() {
+  try { return await caches.open(MODEL_CACHE); } catch (e) { return null; }
+}
+
+async function isCached(cache, name) {
+  try { return Boolean(await cache?.match(modelUrl(name))); } catch (e) { return false; }
+}
+
+/** Downloads a model into the Cache API; persisted is false when it could not be kept there. */
+async function downloadModel(cache, name, onBytes) {
+  const url = modelUrl(name);
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${name} を取得できませんでした (${response.status})`);
   const reader = response.body.getReader();
@@ -85,12 +99,25 @@ async function fetchModel(name, onBytes) {
   }
   const buf = new Uint8Array(received);
   let offset = 0;
-  for (const c of chunks) { buf.set(c, offset); offset += c.length; }
-  if (cache) {
-    try { await cache.put(url, new Response(buf.slice().buffer, { headers: { 'content-type': 'application/octet-stream' } })); }
-    catch (e) { console.warn('モデルを端末に保存できませんでした（次回も再ダウンロードします）:', e); }
+  for (let i = 0; i < chunks.length; i++) {
+    buf.set(chunks[i], offset); offset += chunks[i].length; chunks[i] = null;
   }
-  return buf.buffer;
+  let persisted = false;
+  if (cache) {
+    // Response copies the bytes itself; no copy of our own on top of that.
+    try {
+      await cache.put(url, new Response(buf, { headers: { 'content-type': 'application/octet-stream' } }));
+      persisted = true;
+    } catch (e) { console.warn('モデルを端末に保存できませんでした（次回も再ダウンロードします）:', e); }
+  }
+  return { buffer: buf.buffer, persisted };
+}
+
+async function fetchModel(name, onBytes = () => {}) {
+  const cache = await openModelCache();
+  const cached = cache ? await cache.match(modelUrl(name)) : null;
+  if (cached) { const buf = await cached.arrayBuffer(); onBytes(buf.byteLength, true); return buf; }
+  return (await downloadModel(cache, name, onBytes)).buffer;
 }
 
 async function probeWebGPU() {
@@ -134,7 +161,7 @@ async function createSessionForModel(key, name, buffer, preferGpu) {
   } catch (e) {
     if (!preferGpu) throw e;
     console.warn(`[ototori-omr] ${name}: retrying WASM session from a fresh model buffer`, e);
-    const fresh = await fetchModel(name, () => {});
+    const fresh = await fetchModel(name);
     const session = await ort.InferenceSession.create(fresh, {
       executionProviders: ['wasm'], graphOptimizationLevel: 'all',
     });
@@ -144,8 +171,8 @@ async function createSessionForModel(key, name, buffer, preferGpu) {
 
 async function switchSessionToWasm(entry) {
   const old = entry.session;
-  try { if (typeof old.release === 'function') await old.release(); } catch (e) { /* ignore */ }
-  const buffer = await fetchModel(entry.name, () => {});
+  await releaseSession(old);
+  const buffer = await fetchModel(entry.name);
   const session = await ort.InferenceSession.create(buffer, {
     executionProviders: ['wasm'], graphOptimizationLevel: 'all',
   });
@@ -154,25 +181,136 @@ async function switchSessionToWasm(entry) {
   if (sessions && sessions.info && sessions.info.providers) sessions.info.providers[entry.key] = 'wasm';
 }
 
+// ORT leaves session.run pending for ever when the GPU device is lost, so the
+// loss itself has to fail the call for the WASM fallback to start.
+let gpuLost = false;
+const lostWaiters = new Set();
+const gpuLostError = () => new Error('WebGPU device was lost');
+
+export function watchGpuDevice(device) {
+  gpuLost = false;
+  device?.lost?.then(() => {
+    gpuLost = true;
+    for (const reject of lostWaiters) reject(gpuLostError());
+    lostWaiters.clear();
+  });
+}
+
+export function unlessGpuLost(start) {
+  if (gpuLost) return Promise.reject(gpuLostError());
+  return new Promise((resolve, reject) => {
+    lostWaiters.add(reject);
+    start().then(resolve, reject).finally(() => lostWaiters.delete(reject));
+  });
+}
+
+/** session.run that always frees the input tensors, also when it fails. */
+async function runFeeds(entry, feeds) {
+  const run = () => entry.session.run(feeds);
+  try { return await (entry.ep === 'webgpu' ? unlessGpuLost(run) : run()); }
+  finally { for (const tensor of Object.values(feeds)) disposeTensor(tensor); }
+}
+
+/** Releases a session; one on a lost device may never finish, so it is not awaited. */
+async function releaseSession(session) {
+  const released = Promise.resolve(session?.release?.()).catch(() => {});
+  if (!gpuLost) await released;
+}
+
+/** True when a failed WebGPU session was replaced by WASM, so the call can be retried. */
+async function fallbackToWasm(entry, err) {
+  if (err && err.name === 'Cancelled') return false;
+  const stuck = gpuLost && ortBuild !== WASM_BUILD;
+  if (!stuck && entry.ep !== 'webgpu') return false;
+  console.warn(`[ototori-omr] ${entry.name}: WebGPU inference failed, falling back to WASM`, err);
+  if (stuck) await leaveLostRuntime();
+  else await switchSessionToWasm(entry);
+  return true;
+}
+
+/**
+ * After a lost device the WebGPU build stays inside the unfinished run
+ * ("Session already started"), so every main-thread session moves to the
+ * WASM-only build, which has its own runtime instance.
+ */
+async function leaveLostRuntime() {
+  await importOrt(WASM_BUILD, sessions.info.threads);
+  for (const entry of [sessions.seg, sessions.enc]) await switchSessionToWasm(entry);
+  sessions.dec = null;  // ensureMainDecoder() makes it again in the new runtime
+  sessions.info.backend = 'wasm';
+  sessions.info.ortBuild = WASM_BUILD;
+}
+
+async function importOrt(build, threads) {
+  const runtime = await import(new URL(build, ORT_BASE).href);
+  try { runtime.env.logLevel = 'error'; } catch (e) { /* ignore */ }
+  runtime.env.wasm.wasmPaths = ORT_BASE;
+  runtime.env.wasm.numThreads = self.crossOriginIsolated ? Math.max(1, threads) : 1;
+  if (self.crossOriginIsolated && runtime.env.wasm.numThreads > 1) {
+    try { runtime.env.wasm.proxy = false; } catch (e) { /* ignore */ }
+  }
+  ort = runtime;
+  ortBuild = build;
+}
+
 async function runModel(entry, makeFeeds) {
   try {
-    return await entry.session.run(makeFeeds());
+    return await runFeeds(entry, makeFeeds());
   } catch (err) {
-    if (entry.ep !== 'webgpu' || (err && err.name === 'Cancelled')) throw err;
-    console.warn(`[ototori-omr] ${entry.name}: WebGPU inference failed, falling back to WASM`, err);
-    await switchSessionToWasm(entry);
-    return await entry.session.run(makeFeeds());
+    if (!(await fallbackToWasm(entry, err))) throw err;
+    return await runFeeds(entry, makeFeeds());
+  }
+}
+
+/**
+ * Runs `total` items in batches. batchSize() is asked before every batch, so a
+ * fallback can shrink it; when infer fails and fallback resolves true, the same
+ * start is run again. consume only sees successful batches.
+ */
+export async function runBatches(total, { batchSize, infer, consume, fallback }) {
+  let start = 0;
+  while (start < total) {
+    const n = Math.max(1, Math.min(batchSize(), total - start));
+    let out;
+    try { out = await infer(start, n); }
+    catch (err) {
+      if (await fallback(err)) continue;
+      throw err;
+    }
+    consume(out, start, n);
+    start += n;
   }
 }
 
 /* --------------------------- decoder worker pool --------------------------- */
 
-async function createDecPool(size, ortBase, modelBuffer) {
+export async function createDecPool(size, ortBase, modelBuffer, { onCrash = () => {} } = {}) {
   const entries = [];
   const idle = [];
   const queue = [];
   const pending = new Map();
-  const state = { nextId: 1, generation: 0, heapUsed: 0 };
+  const state = { nextId: 1, generation: 0, heapUsed: 0, healthy: true };
+
+  const terminate = (reason) => {
+    state.healthy = false;
+    for (const entry of entries) {
+      entry.task = null;
+      try { entry.worker.terminate(); } catch (e) { /* ignore */ }
+    }
+    idle.length = 0;
+    queue.length = 0;
+    const tasks = [...pending.values()];
+    pending.clear();
+    for (const task of tasks) task.reject(reason);
+  };
+
+  // A crashed or out-of-memory worker takes the whole pool down.
+  const crash = (error) => {
+    if (!state.healthy) return;
+    console.warn('[ototori-omr] decoder worker crashed', error);
+    onCrash(error);
+    terminate(error);
+  };
 
   const send = (worker, msg, transfer) => {
     if (transfer && transfer.length) worker.postMessage(msg, transfer);
@@ -202,6 +340,8 @@ async function createDecPool(size, ortBase, modelBuffer) {
   };
 
   const handleResult = (entry, msg) => {
+    if (!state.healthy) return;
+    if (msg.type === 'error' && msg.fatal) { crash(new Error(msg.message || 'decoder worker failed')); return; }
     const task = pending.get(msg.id);
     pending.delete(msg.id);
     if (entry.task && entry.task.id === msg.id) entry.task = null;
@@ -261,11 +401,7 @@ async function createDecPool(size, ortBase, modelBuffer) {
       if (msg.heapUsed) state.heapUsed = Math.max(state.heapUsed, msg.heapUsed);
       maxSessionMs = Math.max(maxSessionMs, msg.sessionMs || 0);
       entry.worker.onmessage = (ev) => handleResult(entry, ev.data);
-      entry.worker.onerror = (ev) => {
-        const err = new Error((ev && ev.message) || 'decoder worker error');
-        for (const task of pending.values()) task.reject(err);
-        pending.clear();
-      };
+      entry.worker.onerror = (ev) => crash(new Error((ev && ev.message) || 'decoder worker error'));
       idle.push(entry);
     }
 
@@ -273,8 +409,10 @@ async function createDecPool(size, ortBase, modelBuffer) {
       size,
       sessionMs: maxSessionMs,
       heapUsed: () => state.heapUsed,
+      healthy: () => state.healthy,
       decode(contextData, contextDims, maxSteps) {
         return new Promise((resolve, reject) => {
+          if (!state.healthy) { reject(new Error('decoder worker pool has stopped')); return; }
           const id = state.nextId++;
           const task = {
             id, contextData, contextDims: contextDims || [1, 1280, 512], maxSteps,
@@ -300,11 +438,7 @@ async function createDecPool(size, ortBase, modelBuffer) {
           }
         }
       },
-      terminate() {
-        for (const entry of entries) {
-          try { entry.worker.terminate(); } catch (e) { /* ignore */ }
-        }
-      },
+      terminate() { terminate(cancelledError()); },
     };
   } catch (err) {
     for (const entry of entries) {
@@ -327,76 +461,108 @@ export function ensureLoaded({ threads = 4, decWorkers = null, onProgress = () =
   return loading;
 }
 
+async function releaseSessions({ seg, enc, dec, pool }) {
+  pool?.terminate();
+  for (const session of [seg?.session, enc?.session, dec]) await releaseSession(session);
+}
+
+const createWasmSession = (buffer) => ort.InferenceSession.create(buffer, {
+  executionProviders: ['wasm'], graphOptimizationLevel: 'all',
+});
+
+/** The main-thread decoder, created on first need (no pool, or the pool crashed). */
+async function ensureMainDecoder() {
+  if (!sessions.dec) sessions.dec = await createWasmSession(await fetchModel('decoder.onnx'));
+  return sessions.dec;
+}
+
+function dropPool(crashed) {
+  if (!sessions || sessions.pool !== crashed) return;
+  sessions.pool = null;
+  sessions.info.providers.dec = 'wasm';
+  sessions.info.decWorkers = 0;
+  sessions.info.poolFallback = true;
+}
+
 async function load(threads, decWorkersOverride, onProgress) {
-  const useGpu = await probeWebGPU();
+  // After a lost device the WebGPU build of this page stays unusable.
+  const useGpu = !gpuLost && await probeWebGPU();
   // ORT 1.31.1's ort.webgpu.min.mjs needs the asyncify WASM (not vendored);
   // the default min build uses the vendored JSEP WebGPU+WASM runtime.
-  const ortEntry = useGpu ? 'ort.min.mjs' : 'ort.wasm.min.mjs';
-  ort = await import(new URL(ortEntry, ORT_BASE).href);
-  try { ort.env.logLevel = 'error'; } catch (e) { /* ignore */ }
-  ort.env.wasm.wasmPaths = ORT_BASE;
-  ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.max(1, threads) : 1;
-  if (self.crossOriginIsolated && ort.env.wasm.numThreads > 1) {
-    try { ort.env.wasm.proxy = false; } catch (e) { /* ignore */ }
-  }
+  await importOrt(useGpu ? 'ort.min.mjs' : WASM_BUILD, threads);
   const t0 = now();
   const vocab = await (await fetch(new URL('../models/vocabulary.json', import.meta.url))).json();
-  const buffers = {};
-  const progress = {};
   const total = Object.values(MODEL_SIZES).reduce((a, b) => a + b, 0);
-  let fromCache = true;
+  const progress = {};
+  const report = (name, bytes) => {
+    progress[name] = bytes;
+    onProgress('download', Object.values(progress).reduce((a, b) => a + b, 0), total);
+  };
+
+  // Download what is missing straight into the Cache API, so that at most one
+  // model buffer is held while the sessions are built.
+  const cache = await openModelCache();
+  const missing = [];
   for (const name of MODELS) {
-    buffers[name] = await fetchModel(name, (bytes, cached) => {
-      progress[name] = bytes; if (!cached) fromCache = false;
-      onProgress('download', Object.values(progress).reduce((a, b) => a + b, 0), total);
-    });
+    if (await isCached(cache, name)) progress[name] = MODEL_SIZES[name];
+    else missing.push(name);
+  }
+  let fromCache = missing.length === 0;
+  const held = new Map();  // a download the Cache API did not keep
+  if (cache) {
+    for (const name of missing) {
+      const { buffer, persisted } = await downloadModel(cache, name, (bytes) => report(name, bytes));
+      // Storage is full: the rest are fetched one by one as their sessions are made.
+      if (!persisted) { held.set(name, buffer); break; }
+    }
   }
   const downloadMs = now() - t0;
-  onProgress('session', 0, 3);
-  const t1 = now();
-  const seg = await createSessionForModel('seg', 'segnet.onnx', buffers['segnet.onnx'], useGpu);
-  delete buffers['segnet.onnx'];
-  onProgress('session', 1, 3);
-  const enc = await createSessionForModel('enc', 'encoder.onnx', buffers['encoder.onnx'], useGpu);
-  delete buffers['encoder.onnx'];
-  onProgress('session', 2, 3);
+  const take = async (name) => {
+    const buffer = held.get(name) ?? await fetchModel(name, (bytes, cached) => {
+      if (!cached) { fromCache = false; report(name, bytes); }
+    });
+    held.delete(name);
+    return buffer;
+  };
 
   const decWorkers = decWorkersOverride == null
     ? defaultDecWorkers()
     : Math.max(0, Math.trunc(Number(decWorkersOverride) || 0));
-  let dec = null;
-  let pool = null;
+  let seg = null, enc = null, dec = null, pool = null;
   let poolInitMs = 0;
   let poolError = null;
-  if (decWorkers >= 1) {
-    const tPool = now();
-    try {
-      pool = await createDecPool(decWorkers, ORT_BASE, buffers['decoder.onnx']);
-      poolInitMs = now() - tPool;
-      delete buffers['decoder.onnx'];
-    } catch (e) {
-      poolError = e;
-      pool = null;
-      console.warn('[ototori-omr] decoder worker pool failed; using main-thread WASM decoder:', e);
-      let decBuffer = buffers['decoder.onnx'];
-      if (!decBuffer || decBuffer.byteLength === 0) decBuffer = await fetchModel('decoder.onnx', () => {});
-      dec = await ort.InferenceSession.create(decBuffer, {
-        executionProviders: ['wasm'], graphOptimizationLevel: 'all',
-      });
-      delete buffers['decoder.onnx'];
+  const t1 = now();
+  try {
+    onProgress('session', 0, 3);
+    seg = await createSessionForModel('seg', 'segnet.onnx', await take('segnet.onnx'), useGpu);
+    onProgress('session', 1, 3);
+    enc = await createSessionForModel('enc', 'encoder.onnx', await take('encoder.onnx'), useGpu);
+    onProgress('session', 2, 3);
+    if (decWorkers >= 1) {
+      const tPool = now();
+      try {
+        const created = await createDecPool(decWorkers, ORT_BASE, await take('decoder.onnx'),
+          { onCrash: () => dropPool(created) });
+        pool = created;
+        poolInitMs = now() - tPool;
+      } catch (e) {
+        poolError = e;
+        console.warn('[ototori-omr] decoder worker pool failed; using main-thread WASM decoder:', e);
+      }
     }
-  } else {
-    dec = await ort.InferenceSession.create(buffers['decoder.onnx'], {
-      executionProviders: ['wasm'], graphOptimizationLevel: 'all',
-    });
-    delete buffers['decoder.onnx'];
+    if (seg.ep === 'webgpu' || enc.ep === 'webgpu') watchGpuDevice(ort.env.webgpu?.device);
+    // The pool took (detached) its buffer, so a fallback reads the model again.
+    if (!pool) dec = await createWasmSession(await take('decoder.onnx'));
+    onProgress('session', 3, 3);
+  } catch (e) {
+    await releaseSessions({ seg, enc, dec, pool });
+    throw e;
   }
-  onProgress('session', 3, 3);
 
   const info = {
     threads: ort.env.wasm.numThreads, isolated: self.crossOriginIsolated, fromCache,
     downloadMs: Math.round(downloadMs), sessionMs: Math.round(now() - t1), ort: ORT_VERSION,
-    ortBuild: ortEntry, backend: useGpu ? 'webgpu' : 'wasm',
+    ortBuild, backend: useGpu ? 'webgpu' : 'wasm',
     decWorkers, poolInitMs: Math.round(poolInitMs),
     workerSessionMs: pool ? Math.round(pool.sessionMs || 0) : 0,
     providers: {
@@ -410,6 +576,35 @@ async function load(threads, decWorkersOverride, onProgress) {
   sessions = { seg, enc, dec, pool, info };
   console.info('[ototori-omr] loaded', info);
   return info;
+}
+
+/** State of the recognition runtime and of the downloaded models, for the settings screen. */
+export async function getRuntimeInfo() {
+  let cachedModels = 0;
+  const cache = await openModelCache();
+  for (const name of MODELS) if (await isCached(cache, name)) cachedModels++;
+  const info = sessions?.info;
+  return {
+    loaded: sessions != null,
+    backend: info?.backend ?? null,
+    providers: info ? { ...info.providers } : null,
+    decWorkers: sessions?.pool?.size ?? 0,
+    isolated: Boolean(globalThis.crossOriginIsolated),
+    modelsCached: cachedModels === MODELS.length,
+    cachedModels,
+    totalModels: MODELS.length,
+  };
+}
+
+/** Releases the sessions and deletes the downloaded models; the next recognition downloads them again. */
+export async function clearModelCache() {
+  await loading?.catch(() => {});
+  await busy;
+  const old = sessions;
+  sessions = null;
+  loading = null;
+  if (old) await releaseSessions(old);
+  if (typeof caches !== 'undefined') await caches.delete(MODEL_CACHE);
 }
 
 /* ----------------------------- segmentation ----------------------------- */
@@ -450,45 +645,50 @@ async function segment(gray, width, height, cancelled, onPatch) {
   const plane = WINDOW * WINDOW;
   const f32Patch = new Float32Array(3 * plane);
   let done = 0;
-  let start = 0;
-  while (start < coords.length) {
-    checkCancelled(cancelled);
-    const maxBatch = sessions.seg.ep === 'webgpu' ? (isMobile ? 4 : 8) : 1;
-    const n = Math.max(1, Math.min(maxBatch, coords.length - start));
-    const inputData = n === 1 ? f32Patch : new Float32Array(n * 3 * plane);
-    for (let j = 0; j < n; j++) {
-      const patch = n === 1 ? f32Patch : inputData.subarray(j * 3 * plane, (j + 1) * 3 * plane);
-      fillPatchF32(gray, width, coords[start + j], patch, plane);
-    }
-    const out = await runModel(sessions.seg, () => ({
-      input: new ort.Tensor('float32', inputData, [n, 3, WINDOW, WINDOW]),
-    }));
-    try {
-      const logits = out.output.data;
+  await runBatches(coords.length, {
+    batchSize: () => {
+      checkCancelled(cancelled);
+      return sessions.seg.ep === 'webgpu' ? (isMobile ? 4 : 8) : 1;
+    },
+    infer: (start, n) => {
+      const inputData = n === 1 ? f32Patch : new Float32Array(n * 3 * plane);
       for (let j = 0; j < n; j++) {
-        checkCancelled(cancelled);
-        const { x0, y0, x1, y1 } = coords[start + j];
-        const base = j * 6 * plane;
-        for (let py = 0; py < y1 - y0; py++) {
-          for (let px = 0; px < x1 - x0; px++) {
-            const i = py * WINDOW + px;
-            let best = -Infinity, label = 0;
-            for (let c = 0; c < 6; c++) {
-              const v = logits[base + c * plane + i];
-              if (v > best) { best = v; label = c; }
-            }
-            const d = (y0 + py) * width + x0 + px;
-            sums[d] += label; counts[d]++;
-          }
-        }
-        done++;
-        onPatch(done, total);
+        const patch = n === 1 ? f32Patch : inputData.subarray(j * 3 * plane, (j + 1) * 3 * plane);
+        fillPatchF32(gray, width, coords[start + j], patch, plane);
       }
-    } finally {
-      disposeTensor(out.output);
-    }
-    start += n;
-  }
+      return runFeeds(sessions.seg, {
+        input: new ort.Tensor('float32', inputData, [n, 3, WINDOW, WINDOW]),
+      });
+    },
+    // After the switch batchSize() is 1: WASM never gets a multi-patch batch.
+    fallback: (err) => fallbackToWasm(sessions.seg, err),
+    consume: (out, start, n) => {
+      try {
+        const logits = out.output.data;
+        for (let j = 0; j < n; j++) {
+          checkCancelled(cancelled);
+          const { x0, y0, x1, y1 } = coords[start + j];
+          const base = j * 6 * plane;
+          for (let py = 0; py < y1 - y0; py++) {
+            for (let px = 0; px < x1 - x0; px++) {
+              const i = py * WINDOW + px;
+              let best = -Infinity, label = 0;
+              for (let c = 0; c < 6; c++) {
+                const v = logits[base + c * plane + i];
+                if (v > best) { best = v; label = c; }
+              }
+              const d = (y0 + py) * width + x0 + px;
+              sums[d] += label; counts[d]++;
+            }
+          }
+          done++;
+          onPatch(done, total);
+        }
+      } finally {
+        disposeTensor(out.output);
+      }
+    },
+  });
   const labels = new Uint8Array(gray.length);
   for (let i = 0; i < labels.length; i++) labels[i] = counts[i] === 0 ? 0 : Math.trunc(sums[i] / counts[i]);
   return labels;
@@ -533,6 +733,7 @@ async function decodeStaffMain(canvas, cancelled, maxSteps = 608) {
   const t0 = now();
   const encoded = await encodeCanvas(canvas);
   const context = encoded.output;
+  await ensureMainDecoder();  // after the encoder, which may have changed runtimes
   const encoderMs = now() - t0;
   let reduced = null;
   let cache = [];
@@ -560,9 +761,8 @@ async function decodeStaffMain(canvas, cancelled, maxSteps = 608) {
       let out;
       try {
         out = await sessions.dec.run(feeds);
-      } catch (err) {
+      } finally {
         for (const t of stepTensors) disposeTensor(t);
-        throw err;
       }
       const rhythmVal = argmax(out.out_rhythms.data);
       const pitchVal = argmax(out.out_pitchs.data);
@@ -580,7 +780,6 @@ async function decodeStaffMain(canvas, cancelled, maxSteps = 608) {
       for (let i = 0; i < 32; i++) nextCache.push(out['cache_out' + i]);
       for (let i = 0; i < 32; i++) disposeTensor(cache[i]);
       cache = nextCache;
-      for (const t of stepTensors) disposeTensor(t);
       for (const name of ['out_rhythms', 'out_pitchs', 'out_lifts', 'out_positions',
         'out_articulations', 'out_slurs', 'attention']) disposeTensor(out[name]);
       rhythm = rhythmVal; pitch = pitchVal; lift = liftVal;
@@ -723,28 +922,31 @@ async function recognizeStavesWorkers(gray, width, height, geometries, cancelled
   }
   const pool = sessions.pool;
   if (!pool) throw new Error('decoder worker pool is not initialised');
-  const encodeMemo = new Map();
+  const encodeMemo = new Map();  // contexts not yet handed to a worker
   const decodeMemo = new Map();
   const inflight = new Map();
 
   async function encodePixels(pixels) {
     const key = hashPixels(pixels);
-    const hit = (encodeMemo.get(key) || []).find((m) => sameBytes(m.pixels, pixels) && m.ctx.data.length > 0);
+    const hit = (encodeMemo.get(key) || []).find((m) => sameBytes(m.pixels, pixels));
     if (hit) return hit.ctx;
     checkCancelled(cancelled);
     const encoded = await encodeCanvas(pixels);
     timing.encoder = (timing.encoder || 0) + encoded.ms;
     timing.encodeCalls = (timing.encodeCalls || 0) + 1;
     const ctx = contextFromEncodedTensor(encoded.output);
-    if (encodeMemo.has(key)) {
-      const kept = encodeMemo.get(key).filter((m) => m.ctx.data.length > 0);
-      kept.push({ pixels, ctx });
-      encodeMemo.set(key, kept);
-    } else {
-      encodeMemo.set(key, [{ pixels, ctx }]);
-    }
+    if (!encodeMemo.has(key)) encodeMemo.set(key, []);
+    encodeMemo.get(key).push({ pixels, ctx });
     return ctx;
   }
+
+  // pool.decode transfers (detaches) the buffer, so a context has a single owner.
+  function takeContext(key, ctx) {
+    encodeMemo.set(key, (encodeMemo.get(key) || []).filter((m) => m.ctx !== ctx));
+  }
+
+  const isDecoding = (key, pixels) => [decodeMemo, inflight]
+    .some((map) => (map.get(key) || []).some((m) => sameBytes(m.pixels, pixels)));
 
   function startDecode(pixels) {
     const key = hashPixels(pixels);
@@ -755,6 +957,7 @@ async function recognizeStavesWorkers(gray, width, height, geometries, cancelled
     const promise = (async () => {
       const ctx = await encodePixels(pixels);
       checkCancelled(cancelled);
+      takeContext(key, ctx);
       const out = await pool.decode(ctx.data, ctx.dims, 608);
       const result = { tokens: out.tokens, reachedEos: out.reachedEos, decoderMs: out.decoderMs };
       timing.decoder = (timing.decoder || 0) + result.decoderMs;
@@ -795,7 +998,8 @@ async function recognizeStavesWorkers(gray, width, height, geometries, cancelled
     for (let index = 0; index < geometries.length; index++) {
       checkCancelled(cancelled);
       const pixels = primary[index][1].pixels;
-      await encodePixels(pixels);
+      if (!pool.healthy()) throw new Error('decoder worker pool has stopped');
+      if (!isDecoding(hashPixels(pixels), pixels)) await encodePixels(pixels);
       checkCancelled(cancelled);
       const p = startDecode(pixels);
       p.catch(() => {});
@@ -857,6 +1061,85 @@ async function recognizeStavesWorkers(gray, width, height, geometries, cancelled
   }
 }
 
+/* --------------------------- grand-staff fallback -------------------------- */
+
+/** Encodes here and decodes in a worker; result resolves to null without a usable pool. */
+async function readInPool(pixels, cancelled, timing) {
+  const pool = sessions.pool;
+  if (!pool) return { result: null };
+  const encoded = await encodeCanvas(pixels);
+  timing.encoder = (timing.encoder || 0) + encoded.ms;
+  timing.encodeCalls = (timing.encodeCalls || 0) + 1;
+  const ctx = contextFromEncodedTensor(encoded.output);
+  checkCancelled(cancelled);
+  const result = pool.decode(ctx.data, ctx.dims, 608).catch((e) => {
+    if (sessions.pool || e?.name === 'Cancelled') throw e;
+    return null;
+  });
+  result.catch(() => {});
+  return { result };  // wrapped, so that awaiting this call does not await the decoder
+}
+
+/**
+ * Decodes each braced piano pair with a broken bar once more as a grand staff
+ * and replaces what the new reading repairs (omr-grand-piano.js). staves are
+ * ordered top to bottom and updated in place; their symbols carry page x.
+ */
+async function repairPianoStaves(gray, width, height, staves, systems, cancelled, onProgress, timing) {
+  const warnings = [];
+  const broken = findBrokenPianoSystems(systems.map(systemToMap),
+    staves.map((s) => ({ symbols: s.symbols, lines: s.geometry.lines, profile: s.geometry.profile })));
+  if (!broken.length) return warnings;
+  const started = now();
+  let changed = 0;
+  try {
+    const reads = [];
+    for (const item of broken) {
+      checkCancelled(cancelled);
+      const bounds = grandCropBounds(width, height, staves[item.ri].geometry, staves[item.li].geometry,
+        staves[item.ri - 1]?.geometry, staves[item.li + 1]?.geometry);
+      const pixels = canvasOf(crop(gray, width, bounds), bounds.right - bounds.left, bounds.bottom - bounds.top);
+      reads.push({ item, bounds, pixels, pooled: await readInPool(pixels, cancelled, timing) });
+    }
+    for (let n = 0; n < reads.length; n++) {
+      checkCancelled(cancelled);
+      onProgress('piano', n, reads.length);
+      const { item, bounds, pixels, pooled } = reads[n];
+      let decoded = await pooled.result;
+      if (!decoded) {
+        decoded = await decodeStaffMain(pixels, cancelled);
+        timing.encoder = (timing.encoder || 0) + decoded.encoderMs;
+      }
+      timing.decoder = (timing.decoder || 0) + decoded.decoderMs;
+      const joint = decoded.tokens.map((token) => {
+        const x = tokenPageX(bounds, token);
+        return x == null ? named(token) : [...named(token), x];
+      });
+      const hands = splitGrandStaffAutoT(joint, item.targetBarLengths);
+      for (const [index, symbols] of [[item.ri, hands.rh], [item.li, hands.lh]]) {
+        const staff = staves[index];
+        const merged = mergeGrandPianoHand(staff.symbols, symbols, item.barCount, item.targetBarLengths, decoded.reachedEos);
+        if (!merged.changedBars.length) continue;
+        staff.symbols = merged.symbols;
+        if (merged.replacedStaff) staff.decoded = { ...staff.decoded, reachedEos: true };
+        changed++;
+        warnings.push(`五線 ${staff.number}: ピアノの小節の長さが合わないため、上下の段をまとめて読み直しました（${merged.changedBars.length}小節を置き換え）。音符は原譜で確認してください。`);
+      }
+    }
+    onProgress('piano', reads.length, reads.length);
+  } catch (e) {
+    if (e?.name === 'Cancelled') throw e;
+    checkCancelled(cancelled);
+    // The page is already read; a failed second reading only leaves it as it was.
+    console.warn('[ototori-omr] grand-staff piano reading failed', e);
+    warnings.push('ピアノの段をまとめて読み直せませんでした。小節の長さを原譜で確認してください。');
+  }
+  timing.grand_piano_decodes = broken.length;
+  timing.grand_piano_staves = changed;
+  timing.grand_piano_ms = now() - started;
+  return warnings;
+}
+
 /**
  * PdfOmrEngine.analyzeLayout: ink mask, systems/braces/false staves, and
  * (when tokens are given for every staff) token places.
@@ -866,16 +1149,20 @@ export function analyzeLayout(gray, width, height, staves, tokens = null) {
   const mask = inkMask(gray, width, height);
   const layout = analyze(mask, width, height, staves);
   if (tokens == null || tokens.length !== staves.length) return layout;
-  layout.places = staves.map((s, i) => place(mask, width, height, s.lines, s.left, s.right, tokens[i]));
+  layout.places = placeTokens(mask, width, height, staves, tokens);
   return layout;
 }
 
+const placeTokens = (mask, width, height, staves, tokens) =>
+  staves.map((s, i) => place(mask, width, height, s.lines, s.left, s.right, tokens[i]));
+
 /** PageLayoutResult.toData */
-export function layoutToData(layout) {
+export function layoutToData(layout, grandPianoVersion) {
   const out = {
     systems: layout.systems.map(systemToMap),
     layout: { version: LAYOUT_VERSION, dropped_staves: layout.dropped, line_ink: layout.lineInk },
   };
+  if (grandPianoVersion != null) out.layout.grand_piano_version = grandPianoVersion;
   // Per staff, per token: null or [x, y|null, confidence, snapped, (five line heights)].
   if (layout.places) out.places = layout.places.map((staff) => staff.map(placeToList));
   return out;
@@ -929,18 +1216,40 @@ async function recognizeNow({ rgba, srcWidth, srcHeight, cancelled = () => false
     const geometries = detectStaves(labels, width, height); lap('geometry');
     checkCancelled(cancelled);
     const decodeStart = now();
-    const useWorkers = Boolean(sessions.pool);
-    const page = useWorkers
-      ? await recognizeStavesWorkers(gray, width, height, geometries, cancelled, onProgress, timing)
-      : await recognizeStaves(gray, width, height, geometries, cancelled, onProgress, timing);
+    let page = null;
+    if (sessions.pool) {
+      try {
+        page = await recognizeStavesWorkers(gray, width, height, geometries, cancelled, onProgress, timing);
+      } catch (e) {
+        // A crash has already cleared sessions.pool: finish this page on the main thread.
+        if (sessions.pool || e?.name === 'Cancelled') throw e;
+        checkCancelled(cancelled);
+        console.warn('[ototori-omr] retrying the page with the main-thread decoder', e);
+      }
+    }
+    page ??= await recognizeStaves(gray, width, height, geometries, cancelled, onProgress, timing);
     timing.decode_wall = now() - decodeStart;
-    const tokens = page.staves.map((s) => s.symbols.map((sym, i) => ({
-      rhythm: sym[0], pitch: sym[1], x: tokenPageX(s.crop, s.decoded.tokens[i]) })));
-    const layoutStart = now();
-    const layout = analyzeLayout(gray, width, height,
-      page.staves.map((s) => ({ lines: s.geometry.lines, left: s.geometry.left, right: s.geometry.right, profile: s.geometry.profile })),
-      tokens);
+    // Attention x in page pixels (grand-staff timing) as a 7th field; omitted when unknown.
+    page.staves.forEach((s, index) => {
+      s.number = index + 1;
+      s.symbols = s.symbols.map((sym, i) => {
+        const x = tokenPageX(s.crop, s.decoded.tokens[i]);
+        return x == null ? [...sym] : [...sym, x];
+      });
+    });
+    const boxes = page.staves.map((s) => ({ lines: s.geometry.lines, left: s.geometry.left, right: s.geometry.right, profile: s.geometry.profile }));
+    let layoutStart = now();
+    const mask = inkMask(gray, width, height);
+    const layout = analyze(mask, width, height, boxes);
     timing.layout = now() - layoutStart;
+    // System staff indices are ranks from the top (PageLayout).
+    const ranked = [...page.staves].sort((a, b) => a.geometry.lines[0] - b.geometry.lines[0]);
+    page.warnings.push(...await repairPianoStaves(gray, width, height, ranked, layout.systems, cancelled, onProgress, timing));
+    // Places are found for the final symbols, so that they match one to one.
+    layoutStart = now();
+    layout.places = placeTokens(mask, width, height, boxes, page.staves.map((s) => s.symbols.map((sym) => (
+      { rhythm: sym[0], pitch: sym[1], x: sym[6] ?? null }))));
+    timing.layout += now() - layoutStart;
     timing.total = now() - started;
     timing.threads = sessions.info.threads;
     timing.decWorkers = sessions.pool ? sessions.pool.size : 0;
@@ -954,11 +1263,7 @@ async function recognizeNow({ rgba, srcWidth, srcHeight, cancelled = () => false
         profile: (s.geometry.profile || []).map(([x, o]) => [Math.round(x * 10) / 10, Math.round(o * 100) / 100]),
         crop: [c.left, c.top, c.right, c.bottom],
         reachedEos: s.decoded.reachedEos,
-        // Attention x in page pixels (grand-staff timing) as a 7th field; omitted when unknown.
-        symbols: s.symbols.map((sym, i) => {
-          const x = tokenPageX(c, s.decoded.tokens[i]);
-          return x == null ? [...sym] : [...sym, x];
-        }),
+        symbols: s.symbols,
       };
     });
     const timingOut = {};
@@ -969,7 +1274,7 @@ async function recognizeNow({ rgba, srcWidth, srcHeight, cancelled = () => false
       layout: timingOut.layout, staves: page.staves.length,
       workers: timing.parallel_staves, backend: sessions.info.backend,
     });
-    return { staves, warnings: page.warnings, width, height, ...layoutToData(layout), timing: timingOut };
+    return { staves, warnings: page.warnings, width, height, ...layoutToData(layout, GRAND_PIANO_VERSION), timing: timingOut };
   } finally {
     clearInterval(cancelTimer);
   }
@@ -992,5 +1297,32 @@ export function relayoutPageData({ rgba, srcWidth, srcHeight, data }) {
   }));
   const tokens = items.map((staff) => staff.symbols.map((s) => ({
     rhythm: s[0], pitch: s[1], x: typeof s[6] === 'number' ? s[6] : null })));
-  return layoutToData(analyzeLayout(gray, width, height, staves, tokens));
+  // A new layout does not add the piano fallback: keep what the page was read with.
+  return layoutToData(analyzeLayout(gray, width, height, staves, tokens), data.layout?.grand_piano_version);
+}
+
+/** True for a cached page whose layout is missing or older than targetVersion. */
+export function needsRelayout(cached, targetVersion = LAYOUT_VERSION) {
+  return Boolean(cached) && !(cached.layout && Number(cached.layout.version) >= targetVersion);
+}
+
+/**
+ * A cached page with the current layout: as it is, or re-laid out from
+ * render() (RGBA, no models) and saved with write(). Null when the cache does
+ * not fit the rendered page and it has to be recognised again.
+ */
+export async function upgradeCachedPage(cached, { render, write, cancelled = () => false }) {
+  if (!needsRelayout(cached)) return cached;
+  checkCancelled(cancelled);
+  const image = await render();
+  checkCancelled(cancelled);
+  let upgraded;
+  try {
+    upgraded = { ...cached, ...relayoutPageData({ rgba: image.rgba, srcWidth: image.width, srcHeight: image.height, data: cached }) };
+  } catch (e) {
+    console.warn('[ototori-omr] cached page cannot be re-laid out; recognising it again', e);
+    return null;
+  }
+  await write(upgraded);
+  return upgraded;
 }

@@ -115,7 +115,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('読み込む'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('バックアップから復元'));
+    await tester.tap(find.text('曲ファイル (.ototori) / バックアップを開く'));
     await tester.pumpAndSettle();
     expect(ids, [null]);
     await h.session.openProject('restored-id');

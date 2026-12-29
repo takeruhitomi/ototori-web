@@ -98,7 +98,7 @@ class _LibraryTabState extends State<LibraryTab> {
         body: RefreshIndicator(onRefresh: library.refresh, child: CustomScrollView(slivers: [
           SliverAppBar.large(title: const Text('ライブラリ'), backgroundColor: c.background, actions: [
             PopupMenuButton<String>(tooltip: '読み込む', icon: const Icon(Icons.file_download_outlined), onSelected: _import, itemBuilder: (context) => const [
-              PopupMenuItem(value: 'backup', child: ListTile(leading: Icon(Icons.unarchive_rounded), title: Text('バックアップから復元'))),
+              PopupMenuItem(value: 'backup', child: ListTile(leading: Icon(Icons.unarchive_rounded), title: Text('曲ファイル (.ototori) / バックアップを開く'))),
               PopupMenuItem(value: 'json', child: ListTile(leading: Icon(Icons.data_object_rounded), title: Text('score.jsonを読み込む'))),
             ]),
             const SizedBox(width: 4),

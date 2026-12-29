@@ -31,6 +31,10 @@ class OmrStaffAssembler {
     var pageNumber = 1;
     var systemNumber = 0;
     final warnings = <String>[];
+    // Recovered misreadings are reported once per staff.
+    void warnOnce(String warning) {
+      if (!warnings.contains(warning)) warnings.add(warning);
+    }
     var placeholder = false;
     // Page position of the current bar's left end (staff start or barline).
     SymbolPlace? boundary;
@@ -128,10 +132,9 @@ class OmrStaffAssembler {
                 .map((s) => s.slur)
                 .where((s) => s != '_' && s != '.')
                 .toSet();
-            if (slurs.length > 1) {
-              throw const FormatException('和音内の異なるスラーはまだ組み立てられません。');
-            }
-            final slur = slurs.isEmpty ? '' : slurs.single;
+            // Differing slur marks in one chord: keep the first.
+            if (slurs.length > 1) warnOnce('和音内の異なるスラーは最初のものを残しました。');
+            final slur = slurs.isEmpty ? '' : slurs.first;
             final stops = <String>[];
             final starts = <String>[];
             if (slur.contains('slurStop')) {
@@ -192,8 +195,10 @@ class OmrStaffAssembler {
         closeAt(group.first.place);
         if (rhythm == 'repeatEndStart') current.repeatStart = true;
       } else if (rhythm.startsWith('keySignature_')) {
+        // A misread mid-bar signature must not cost the whole staff.
         if (current.events.isNotEmpty) {
-          throw const FormatException('小節途中の調号変更はまだ組み立てられません。');
+          warnOnce('小節途中の調号記号を無視しました。');
+          continue;
         }
         keyFifths = int.parse(rhythm.substring('keySignature_'.length));
         if (keyFifths < -7 || keyFifths > 7) {
@@ -208,7 +213,8 @@ class OmrStaffAssembler {
         if (current.events.isEmpty) current.clef = clef;
       } else if (rhythm.startsWith('timeSignature/')) {
         if (current.events.isNotEmpty) {
-          throw const FormatException('小節途中の拍子変更はまだ組み立てられません。');
+          warnOnce('小節途中の拍子記号を無視しました。');
+          continue;
         }
         denominator = int.tryParse(rhythm.substring('timeSignature/'.length));
         if (denominator == null || denominator <= 0) {
