@@ -28,6 +28,10 @@ class OmrStaffAssembler {
     String? activeSlur;
     Map<String, dynamic>? activeSlurStart;
     var slurCounter = 0;
+    // A start ignored inside an open slur: a tie if the next note repeats it.
+    Map<String, dynamic>? pendingInnerTieStart;
+    var pendingTieBar = 0;
+    var pendingTieEnd = BeatFraction.zero;
     var pageNumber = 1;
     var systemNumber = 0;
     final warnings = <String>[];
@@ -41,6 +45,13 @@ class OmrStaffAssembler {
 
     void closeMeasure() {
       if (current.events.isEmpty) return;
+      // Only a note reaching the barline stays adjacent to the next bar.
+      if (pendingTieBar == current.number && pendingTieEnd == cursor) {
+        pendingTieBar++;
+        pendingTieEnd = BeatFraction.zero;
+      } else {
+        pendingInnerTieStart = null;
+      }
       current.length = cursor;
       measures.add(current);
       current = _Measure(measures.length + 1);
@@ -133,10 +144,20 @@ class OmrStaffAssembler {
                 .where((s) => s != '_' && s != '.')
                 .toSet();
             // Differing slur marks in one chord: keep the first.
-            if (slurs.length > 1) warnOnce('和音内の異なるスラーは最初のものを残しました。');
-            final slur = slurs.isEmpty ? '' : slurs.first;
+            var slur = slurs.isEmpty ? '' : slurs.first;
             final stops = <String>[];
             final starts = <String>[];
+            final waiting = pendingInnerTieStart;
+            if (waiting != null && !isGrace && slur.contains('slurStop') &&
+                current.number == pendingTieBar && cursor == pendingTieEnd &&
+                _tiedPitches(waiting['pitches'] as List, pitches.whereType<int>().toList())) {
+              // Its own id for resolveTies; the outer slur stays open.
+              final id = '$staffId-slur-${++slurCounter}';
+              (waiting['slur_starts'] as List<String>).add(id);
+              stops.add(id);
+              pendingInnerTieStart = null;
+              slur = slur.replaceFirst('slurStop', '');
+            }
             if (slur.contains('slurStop')) {
               if (activeSlur == null) {
                 // Usually a tie or slur from the previous system.
@@ -147,11 +168,12 @@ class OmrStaffAssembler {
               activeSlur = null;
               activeSlurStart = null;
             }
+            var innerStart = false;
             if (slur.contains('slurStart')) {
               if (activeSlur != null) {
                 // homr emits a fixed slur number per staff. Repeated starts do
                 // not replace the opening endpoint in the PC MusicXML importer.
-                warnings.add('スラーの開始が重複したため、追加の開始記号を無視しました。');
+                innerStart = true;
               } else {
                 activeSlur = '$staffId-slur-${++slurCounter}';
                 starts.add(activeSlur);
@@ -178,6 +200,11 @@ class OmrStaffAssembler {
             }
             current.events.add(event);
             if (starts.isNotEmpty) activeSlurStart = event;
+            if (innerStart && !isGrace && layer == sounding) {
+              pendingInnerTieStart = event;
+              pendingTieBar = current.number;
+              pendingTieEnd = cursor + duration;
+            }
           }
         }
         if (!isGrace && !mixed) cursor = cursor + durations.first;

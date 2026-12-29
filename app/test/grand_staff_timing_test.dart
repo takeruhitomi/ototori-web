@@ -254,7 +254,7 @@ void main() {
     });
   });
 
-  group('the assembler recovers misreadings with one warning', () {
+  group('the assembler recovers misreadings', () {
     test('mid-bar key and time signatures', () {
       final staff = staffFromSymbols([at('note_4', 'C5', 100), at('keySignature_2', '.', 150),
         at('keySignature_3', '.', 160), at('timeSignature/4', '.', 170), at('note_4', 'D5', 200), bar]);
@@ -273,7 +273,7 @@ void main() {
       expect((events.first as Map)['slur_starts'], hasLength(1));
       expect((events.first as Map)['slur_stops'], isEmpty);
       expect((events.last as Map)['slur_stops'], hasLength(1));
-      expect((map['warnings'] as List).where((w) => '$w'.contains('和音内')), hasLength(1));
+      expect(map['warnings'], isEmpty);
     });
   });
 
