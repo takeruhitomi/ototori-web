@@ -35,7 +35,7 @@ class _PracticeTabState extends State<PracticeTab> {
   /// The chosen note by ID, so it stays chosen while events move.
   String? _noteId;
   int _pitch = 0;
-  bool _addNoteMode = false, _dimOriginal = true, _soloBarPreview = false;
+  bool _editPiano = false, _dimOriginal = true, _soloBarPreview = false;
   ScoreDocument? _editScore;
 
   @override
@@ -60,7 +60,7 @@ class _PracticeTabState extends State<PracticeTab> {
     if (s.playing) unawaited(s.togglePlay());
     _mixerOpen.value = false;
     setState(() {
-      _editing = true; _editMeasure = m; _noteId = null; _addNoteMode = false; _editScore = score;
+      _editing = true; _editMeasure = m; _noteId = null; _editPiano = false; _editScore = score;
     });
   }
 
@@ -124,7 +124,7 @@ class _PracticeTabState extends State<PracticeTab> {
     final count = s.score!.measures(0).length;
     for (var i = 1; i < count; i++) {
       final m = (_editMeasure + i) % count;
-      if (BarView.of(s.score!, s.layout, m).suspects > 0) return _goBar(s, m);
+      if (BarView.of(s.score!, s.layout, m).suspectsFor(_editPiano) > 0) return _goBar(s, m);
     }
     s.notice('原譜で見つからなかった音は、ほかの小節にはありません。');
   }
@@ -166,6 +166,14 @@ class _PracticeTabState extends State<PracticeTab> {
       _pitch = (score.event(staff, m, added!)['pitches'] as List).indexOf(sounding);
     });
     _audition(s, sounding, '${score.staves[staff]['role']}'.startsWith('piano'));
+  }
+
+  void _togglePiano(PracticeSession s) {
+    final sel = _selection(s.score!);
+    setState(() {
+      _editPiano = !_editPiano;
+      if (!_editPiano && sel != null && isPianoStaff(s.score!, sel.staff)) _noteId = null;
+    });
   }
 
   void _playBar(PracticeSession s) {
@@ -275,7 +283,11 @@ class _PracticeTabState extends State<PracticeTab> {
         final sheet = s.sourceHash == null ? _NoSource(session: s) : ScoreSheet(session: s,
           onEditBar: (m) => _openEditor(s, m), showNotes: scope.settings.showRecognized,
           editMode: editing, editMeasure: editing ? _editMeasure : null, editSelection: sel,
-          addNoteMode: _addNoteMode, dimOriginalInEdit: _dimOriginal,
+          includePiano: _editPiano, dimOriginalInEdit: _dimOriginal,
+          popover: sel == null ? null : DirectNotePopover(session: s, measure: _editMeasure, selection: sel,
+            onSelectPitch: (p) => setState(() => _pitch = p),
+            onEdit: (change, {sounding, preview = false}) => _apply(s, change, sounding: sounding, preview: preview)),
+          onClearSelection: () { if (_noteId != null) setState(() => _noteId = null); },
           onSelectEditMeasure: (m) => _goBar(s, m),
           onSelectNote: (staff, event, pitch) => _select(s, staff, event, pitch),
           onDropPitch: (sel, step) => _dropPitch(s, sel, step),
@@ -300,15 +312,12 @@ class _PracticeTabState extends State<PracticeTab> {
                 child: sheet,
               )),
               if (editing) DirectEditorDock(key: const ValueKey('edit-dock'), session: s, measure: _editMeasure, selection: sel,
-                addNoteMode: _addNoteMode, soloBar: _soloBarPreview,
-                onToggleAddNote: () => setState(() => _addNoteMode = !_addNoteMode),
+                soloBar: _soloBarPreview,
                 onToggleSolo: () {
                   HapticFeedback.selectionClick();
                   setState(() => _soloBarPreview = !_soloBarPreview);
                 },
-                onPlayBar: () => _playBar(s),
-                onSelectPitch: (p) => setState(() => _pitch = p),
-                onEdit: (change, {sounding, preview = false}) => _apply(s, change, sounding: sounding, preview: preview))
+                onPlayBar: () => _playBar(s))
               else PlayerBar(session: s, mixerOpen: _mixerOpen.value,
                 onMixer: () => _mixerOpen.value = !_mixerOpen.value),
             ]),
@@ -324,7 +333,9 @@ class _PracticeTabState extends State<PracticeTab> {
     final m = _editMeasure;
     final count = score.measures(0).length;
     final number = score.measure(0, m)['number'] ?? m + 1;
-    final suspects = BarView.of(score, s.layout, m).suspects;
+    final suspects = BarView.of(score, s.layout, m).suspectsFor(_editPiano);
+    final canAddPiano = hasVocalStaff(score) &&
+      Iterable<int>.generate(score.staves.length).any((i) => isPianoStaff(score, i));
     final nav = Row(mainAxisSize: narrow ? MainAxisSize.max : MainAxisSize.min, children: [
       IconButton(tooltip: '前の小節', onPressed: m > 0 ? () => _goBar(s, m - 1) : null, icon: const Icon(Icons.chevron_left_rounded)),
       Flexible(fit: narrow ? FlexFit.tight : FlexFit.loose, child: Column(mainAxisSize: MainAxisSize.min, children: [
@@ -357,6 +368,7 @@ class _PracticeTabState extends State<PracticeTab> {
               case 'split': _splitBar(s);
               case 'merge': _mergeBar(s);
               case 'dim': setState(() => _dimOriginal = !_dimOriginal);
+              case 'piano': _togglePiano(s);
               case 'classic': openBarEditor(context, s, _editMeasure);
               case 'export': _exportMusicXml(s);
               case 'import': _importMusicXml(s);
@@ -368,6 +380,7 @@ class _PracticeTabState extends State<PracticeTab> {
               child: const ListTile(leading: Icon(Icons.merge_rounded), title: Text('次の小節と1つにつなぐ'))),
             const PopupMenuDivider(),
             CheckedPopupMenuItem(value: 'dim', checked: _dimOriginal, child: const Text('原譜を薄く表示')),
+            if (canAddPiano) CheckedPopupMenuItem(value: 'piano', checked: _editPiano, child: const Text('ピアノも編集対象にする')),
             const PopupMenuItem(value: 'classic', child: ListTile(leading: Icon(Icons.edit_note_rounded), title: Text('従来の小節エディタで開く'))),
             const PopupMenuDivider(),
             const PopupMenuItem(value: 'export', child: ListTile(leading: Icon(Icons.description_rounded), title: Text('MusicXML を書き出す（MuseScore用）'))),

@@ -11,6 +11,11 @@ String staffName(ScoreDocument score, int i) {
   return st['role'] == 'piano_rh' ? 'ピアノ右手' : st['role'] == 'piano_lh' ? 'ピアノ左手' : '${st['name'] ?? st['id']}';
 }
 
+bool isPianoStaff(ScoreDocument score, int i) => '${score.staves[i]['role']}'.startsWith('piano');
+
+bool hasVocalStaff(ScoreDocument score) =>
+  Iterable<int>.generate(score.staves.length).any((i) => !isPianoStaff(score, i));
+
 /// How a note or rest of [beats] quarter beats is engraved.
 typedef NoteGlyph = ({bool hollow, bool stem, int flags, int dots, double base});
 
@@ -228,10 +233,41 @@ class BarView {
     }()];
   }
 
+  /// The placed staves edited on the page: the sung ones, unless [includePiano].
+  /// A score or a bar with no sung staff on the page offers what it has.
+  List<BarStaff> editable(bool includePiano) {
+    final placed = staves.where((s) => s.lines != null).toList();
+    if (includePiano) return placed;
+    final sung = placed.where((s) => !isPianoStaff(score, s.staff)).toList();
+    return sung.isEmpty ? placed : sung;
+  }
+
+  /// [p] (page pixels) lies on or just around a piano staff of this bar.
+  bool pianoAreaContains(Offset p) {
+    BarStaff? nearest;
+    var best = double.infinity;
+    for (final st in staves) {
+      final lines = st.lines;
+      if (lines == null) continue;
+      final d = (lines.line(2, p.dx) - p.dy).abs();
+      if (d < best) { best = d; nearest = st; }
+    }
+    if (nearest == null || !isPianoStaff(score, nearest.staff)) return false;
+    final lines = nearest.lines!;
+    final h = lines.half(p.dx);
+    return p.dx >= lines.x0 - h && p.dx <= lines.x1 + h && p.dy >= lines.top(p.dx) - 6 * h && p.dy <= lines.bottom(p.dx) + 6 * h;
+  }
+
   /// Number of heads in this bar that were not found on the image.
-  int get suspects {
+  int get suspects => suspectsFor(true);
+
+  /// [suspects] of the staves a singer edits: without [includePiano] only the
+  /// sung ones, when the score has any.
+  int suspectsFor(bool includePiano) {
+    final all = includePiano || !hasVocalStaff(score);
     var n = 0;
     for (final st in staves) {
+      if (!all && isPianoStaff(score, st.staff)) continue;
       for (var e = 0; e < score.events(st.staff, measure).length; e++) { n += heads(st.staff, e).where((h) => h.suspect).length; }
     }
     return n;

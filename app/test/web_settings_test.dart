@@ -66,7 +66,7 @@ void main() {
   testWidgets('the web settings show the browser copy, model cache and stored data', (tester) async {
     FakeBrowser().install(tester);
     await pumpSettings(tester, Harness(), web: true);
-    expect(find.text('0.3.0'), findsOneWidget);
+    expect(find.text('0.3.1'), findsOneWidget);
     expect(find.text('ブラウザ版（PC / スマホ）'), findsOneWidget);
     expect(find.text('Android 13以上'), findsNothing);
     expect(find.textContaining('楽譜がサーバーへ送られることはありません'), findsOneWidget);

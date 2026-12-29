@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:choir_mobile/app/bar_editor.dart';
 import 'package:choir_mobile/app/direct_editor_dock.dart';
+import 'package:choir_mobile/app/direct_editor_overlay.dart';
 import 'package:choir_mobile/app/player_bar.dart';
 import 'package:choir_mobile/app/practice_tab.dart';
 import 'package:choir_mobile/app/score_sheet.dart';
@@ -28,6 +29,28 @@ Map<String, dynamic> bar(int number, List<double> lines, List<Map<String, dynami
     'snapped0': true, 'snapped1': true},
   'events': events,
 };
+
+/// [score] with a piano under the voices; its right hand has a head that was
+/// not found on the image in each bar.
+Map<String, dynamic> withPiano({bool voices = true}) {
+  const rh = [330.0, 340.0, 350.0, 360.0, 370.0], lh = [430.0, 440.0, 450.0, 460.0, 470.0];
+  Map<String, dynamic> unsure(Map<String, dynamic> note) {
+    ((note['place'] as Map)['heads'] as List).first['snapped'] = false;
+    return note;
+  }
+  final data = score();
+  ((data['meta'] as Map)['layout']['pages'][0]['systems'][0] as Map)['y1'] = 500;
+  data['staves'] = [
+    if (voices) ...data['staves'] as List,
+    {'id': 'P1', 'name': 'Piano', 'role': 'piano_rh', 'measures': [
+      bar(1, rh, [unsure(note('0', '4', 64, 260, 370))]), bar(2, rh, [unsure(note('0', '4', 64, 700, 370))]),
+    ]},
+    {'id': 'P2', 'name': 'Piano', 'role': 'piano_lh', 'measures': [
+      bar(1, lh, [note('0', '4', 43, 260, 470)])..['clef'] = 'F', bar(2, lh, [note('0', '4', 43, 700, 470)])..['clef'] = 'F',
+    ]},
+  ];
+  return data;
+}
 
 Map<String, dynamic> score({bool source = true, bool layout = true}) => {
   'title': '直接編集', 'tempo_bpm': 90,
@@ -121,7 +144,25 @@ void main() {
     await settle(tester);
   }
 
-  Finder pad(String label) => find.widgetWithText(OutlinedButton, label);
+  /// A button of the floating mini-bar.
+  Finder pad(String label) => find.byTooltip(label);
+
+  Finder popover() => find.byKey(const ValueKey('note-popover'));
+
+  /// The drag area of a note or rest of the edited bar.
+  Finder noteArea(int staff, int event, [int pitch = 0]) => find.byKey(ValueKey('note-$staff-$event-$pitch'));
+
+  Future<void> longPressPage(WidgetTester tester, double x, double y) async {
+    await tester.longPressAt(at(tester, x, y));
+    await settle(tester);
+  }
+
+  /// Drags from the middle of [finder] by the distance between two page points.
+  Future<void> drag(WidgetTester tester, Finder finder, Offset from, Offset to) async {
+    final delta = at(tester, to.dx, to.dy) - at(tester, from.dx, from.dy);
+    await tester.timedDragFrom(tester.getCenter(finder), delta, const Duration(milliseconds: 300));
+    await settle(tester);
+  }
 
   List<String> shape(Harness h, [int m = 0, int staff = 0]) =>
     [for (final e in h.session.score!.events(staff, m)) '${e['onset']}+${e['duration']}:${(e['pitches'] as List).join(',')}'];
@@ -135,18 +176,35 @@ void main() {
     expect(find.byType(DirectEditorDock), findsOneWidget);
     expect(find.byType(PlayerBar), findsNothing);
     expect(find.byType(BarEditorPage), findsNothing);
+    expect(popover(), findsNothing);
+    expect(find.text('ドラッグで音高・長押しで追加'), findsOneWidget);
     // Zoomed to the bar: the page is drawn much wider than the screen.
     expect(tester.getRect(overlay()).width, greaterThan(412 * 1.2));
 
     await tapAt(tester, 260, 140);
+    expect(popover(), findsOneWidget);
     expect(find.text('E4'), findsOneWidget);
-    expect(find.text('Soprano・1拍目・4分音符'), findsOneWidget);
+    expect(find.text('E4・1拍目・4分音符'), findsOneWidget);
     expect(played().last, [64]);
+    // The tools float above the chosen note, inside the score.
+    expect(tester.getRect(popover()).bottom, lessThan(at(tester, 260, 140).dy - 20));
+    expect(tester.getRect(popover()).left, greaterThanOrEqualTo(8));
+    expect(tester.getRect(popover()).width, DirectNotePopover.noteWidth);
 
-    await press(tester, pad('8分'));
+    await press(tester, pad('8分音符'));
     expect(shape(h).take(2), ['0+1/2:64', '1/2+1/2:']);
-    await press(tester, pad('4分'));
+    await press(tester, pad('付点'));
+    expect(shape(h).first, '0+3/4:64');
+    await press(tester, pad('4分音符'));
+    expect(shape(h).first, '0+3/2:64'); // the dot stays
+    await press(tester, pad('付点'));
+    expect(shape(h).first, '0+1:64');
+    await press(tester, find.byTooltip('元に戻す'));
+    await press(tester, find.byTooltip('元に戻す'));
+    await press(tester, find.byTooltip('元に戻す'));
+    await press(tester, find.byTooltip('元に戻す'));
     expect(shape(h), ['0+1:64', '1+1:65', '2+2:']);
+
     await press(tester, pad('♭'));
     expect(h.session.score!.events(0, 0)[0]['pitches'], [63]);
     expect(find.text('E♭4'), findsOneWidget); // still on the E line
@@ -159,12 +217,15 @@ void main() {
     await press(tester, pad('タイ'));
     expect(h.session.score!.events(0, 0)[0]['tie_start'], isNull); // F follows E
 
-    // A tap on the third beat of the G line adds a note there.
-    await press(tester, find.text('＋追加'));
-    await tapAt(tester, 450, 130);
+    // A tap on empty paper of the bar puts the tools away.
+    await tapAt(tester, 560, 90);
+    expect(popover(), findsNothing);
+    expect(find.text('ドラッグで音高・長押しで追加'), findsOneWidget);
+
+    // A long press on the third beat of the G line adds a note there.
+    await longPressPage(tester, 450, 130);
     expect(shape(h), ['0+1:64', '1+1:65', '2+1:67', '3+1:']);
     expect(find.text('G4'), findsOneWidget);
-    await press(tester, find.text('＋追加'));
 
     await press(tester, find.byTooltip('元に戻す'));
     expect(shape(h), ['0+1:64', '1+1:65', '2+2:']);
@@ -173,44 +234,124 @@ void main() {
 
     await press(tester, find.text('完了'));
     expect(find.byType(DirectEditorDock), findsNothing);
+    expect(popover(), findsNothing);
     expect(find.byType(PlayerBar), findsOneWidget);
     expect(overlay(), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('dragging a head changes its pitch and the right handle its length', (tester) async {
+  testWidgets('one drag on any note changes its pitch; the right handle its length', (tester) async {
     final h = await open(tester);
     await edit(tester);
-    await tapAt(tester, 350, 135);
-    expect(find.text('F4'), findsOneWidget);
+    expect(popover(), findsNothing);
 
-    // Two staff steps up (five page pixels each): F4 -> A4.
-    final start = tester.getCenter(find.byKey(const ValueKey('pitch-handle')));
-    await tester.timedDragFrom(start, at(tester, 350, 125) - at(tester, 350, 135), const Duration(milliseconds: 300));
-    await settle(tester);
+    // Two staff steps up (five page pixels each) without choosing first: F4 -> A4.
+    await drag(tester, noteArea(0, 1), const Offset(350, 135), const Offset(350, 125));
     expect(h.session.score!.events(0, 0)[1]['pitches'], [69]);
     expect(find.text('A4'), findsOneWidget);
     expect(played().last, [69]);
 
+    // Another note, again in one motion.
+    await drag(tester, noteArea(1, 0), const Offset(260, 245), const Offset(260, 240));
+    expect(h.session.score!.events(1, 0)[0]['pitches'], [64]);
+    expect(find.text('E4・1拍目・全音符'), findsOneWidget);
+
     // To the barline: the note takes the rest of the bar.
+    await tapAt(tester, 350, 125);
     final handle = tester.getCenter(find.byKey(const ValueKey('duration-handle')));
     await tester.timedDragFrom(handle, at(tester, 600, 135) - at(tester, 450, 135), const Duration(milliseconds: 300));
     await settle(tester);
     expect(shape(h), ['0+1:64', '1+3:69']);
-    expect(find.text('Soprano・2拍目・付点2分音符'), findsOneWidget);
+    expect(find.text('A4・2拍目・付点2分音符'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the mini-bar hides during a drag; a second finger cancels the drag', (tester) async {
+    final h = await open(tester);
+    await edit(tester);
+    await tapAt(tester, 260, 140);
+    expect(popover(), findsOneWidget);
+
+    var finger = await tester.startGesture(tester.getCenter(noteArea(0, 0)));
+    await finger.moveBy(const Offset(0, -10));
+    await finger.moveBy(const Offset(0, -10));
+    await tester.pump();
+    expect(popover(), findsNothing);
+    await finger.up();
+    await settle(tester);
+    expect(popover(), findsOneWidget);
+    final moved = shape(h).first;
+    expect(moved, isNot('0+1:64'));
+
+    finger = await tester.startGesture(tester.getCenter(noteArea(0, 0)));
+    await finger.moveBy(const Offset(0, -10));
+    await finger.moveBy(const Offset(0, -10));
+    final other = await tester.startGesture(at(tester, 560, 90), pointer: 9);
+    await finger.moveBy(const Offset(0, -10));
+    await finger.up();
+    await other.up();
+    await settle(tester);
+    expect(shape(h).first, moved);
+    expect(popover(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('long press adds a note or chord tone; on a head it only chooses, and a held finger can still drag', (tester) async {
+    final h = await open(tester);
+    await edit(tester);
+    final before = shape(h);
+    await longPressPage(tester, 260, 140);
+    expect(shape(h), before);
+    expect(find.text('E4'), findsOneWidget);
+
+    final finger = await tester.startGesture(at(tester, 350, 135));
+    await tester.pump(const Duration(seconds: 1));
+    await finger.moveBy(const Offset(0, -6));
+    await finger.moveBy(const Offset(0, -6));
+    await finger.up();
+    await settle(tester);
+    expect((h.session.score!.events(0, 0)[1]['pitches'] as List).single, greaterThan(65));
+    expect(shape(h).length, before.length);
+
+    // A third above the first note.
+    await longPressPage(tester, 260, 130);
+    expect(h.session.score!.events(0, 0)[0]['pitches'], [64, 67]);
+
+    // Chord tones are chosen by chips; the bin removes only the chosen one.
+    expect(find.byTooltip('E4を選ぶ'), findsOneWidget);
+    await press(tester, find.byTooltip('E4を選ぶ'));
+    await press(tester, pad('この音を消す'));
+    expect(h.session.score!.events(0, 0)[0]['pitches'], [67]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the mini-bar ties, turns a note into a rest and a rest into a note', (tester) async {
+    final h = await open(tester);
+    await edit(tester);
+    await drag(tester, noteArea(0, 1), const Offset(350, 135), const Offset(350, 140));
+    await tapAt(tester, 260, 140);
+    await press(tester, pad('タイ'));
+    expect(h.session.score!.events(0, 0)[0]['tie_start'], true);
+    expect(h.session.score!.events(0, 0)[1]['tie_stop'], true);
+    await press(tester, pad('タイ'));
+    expect(h.session.score!.events(0, 0)[0]['tie_start'], isNull);
+
+    await press(tester, pad('休符にする'));
+    expect(shape(h).first, '0+1:');
+    expect(popover(), findsOneWidget);
+    expect(tester.getRect(popover()).width, DirectNotePopover.restWidth);
+    expect(find.text('1拍目・4分休符'), findsOneWidget);
+    await press(tester, pad('音符にする'));
+    expect((h.session.score!.events(0, 0)[0]['pitches'] as List), hasLength(1));
+    expect(find.text('休符にする'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
   testWidgets('a note dragged far off its staff can be chosen again', (tester) async {
     final h = await open(tester);
     await edit(tester);
-    await tapAt(tester, 260, 245);
-    expect(find.text('D4'), findsOneWidget);
-
     // Eleven steps down: well below the area around the staves.
-    final start = tester.getCenter(find.byKey(const ValueKey('pitch-handle')));
-    await tester.timedDragFrom(start, at(tester, 260, 300) - at(tester, 260, 245), const Duration(milliseconds: 300));
-    await settle(tester);
+    await drag(tester, noteArea(1, 0), const Offset(260, 245), const Offset(260, 300));
     expect(h.session.score!.events(1, 0)[0]['pitches'], [43]);
 
     await tapAt(tester, 260, 140);
@@ -223,19 +364,84 @@ void main() {
   testWidgets('a rest dragged becomes a note; another bar is chosen by tapping it', (tester) async {
     final h = await open(tester);
     await edit(tester);
-    await tapAt(tester, 450, 120);
-    expect(find.text('休符'), findsOneWidget);
-    final start = tester.getCenter(find.byKey(const ValueKey('pitch-handle')));
-    await tester.timedDragFrom(start, at(tester, 450, 100) - at(tester, 450, 120), const Duration(milliseconds: 300));
-    await settle(tester);
+    await drag(tester, noteArea(0, 2), const Offset(450, 120), const Offset(450, 100));
     expect(h.session.score!.events(0, 0)[2]['pitches'], [77]);
 
-    await tapAt(tester, 640, 120);
+    await tapAt(tester, 612, 120);
     expect(find.text('2小節'), findsOneWidget);
+    expect(popover(), findsNothing);
     await tapAt(tester, 700, 115);
     expect(find.text('C5'), findsOneWidget);
     await press(tester, find.byTooltip('前の小節'));
     expect(find.text('1小節'), findsOneWidget);
+  });
+
+  testWidgets('the piano is left alone until it is asked for', (tester) async {
+    final h = await open(tester, data: withPiano());
+    final notices = <String>[];
+    final sub = h.session.notices.listen(notices.add);
+    addTearDown(sub.cancel);
+    await edit(tester);
+    expect(noteArea(0, 0), findsOneWidget);
+    expect(noteArea(2, 0), findsNothing);
+    expect(find.text('見つからない音 1'), findsNothing);
+    await press(tester, find.byTooltip('次の要確認'));
+    expect(notices.last, contains('ほかの小節にはありません'));
+
+    await tapAt(tester, 260, 370);
+    expect(notices.last, contains('MuseScore'));
+    expect(popover(), findsNothing);
+    notices.clear();
+    await longPressPage(tester, 450, 360);
+    expect(notices.single, contains('MuseScore'));
+    expect(shape(h, 0, 2), ['0+4:64']);
+
+    await press(tester, find.byTooltip('その他'));
+    await press(tester, find.text('ピアノも編集対象にする'));
+    expect(noteArea(2, 0), findsOneWidget);
+    expect(find.text('見つからない音 1'), findsOneWidget);
+    await tapAt(tester, 260, 370);
+    expect(popover(), findsOneWidget);
+    expect(find.text('Pf'), findsOneWidget);
+    await drag(tester, noteArea(2, 0), const Offset(260, 370), const Offset(260, 365));
+    expect(shape(h, 0, 2), ['0+4:65']);
+
+    // Leaving the piano again drops its note.
+    await press(tester, find.byTooltip('その他'));
+    await press(tester, find.text('ピアノも編集対象にする'));
+    expect(noteArea(2, 0), findsNothing);
+    expect(popover(), findsNothing);
+    expect(find.text('ドラッグで音高・長押しで追加'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a score for piano alone is edited as it is', (tester) async {
+    final data = withPiano(voices: false);
+    final scene = EditScene.of(ScoreDocument.parse(jsonEncode(data)), data['meta']['layout'] as Map, 0)!;
+    expect(scene.staves.map((s) => s.staff), [0, 1]);
+    final choir = withPiano();
+    final document = ScoreDocument.parse(jsonEncode(choir));
+    final layout = choir['meta']['layout'] as Map;
+    expect(EditScene.of(document, layout, 0)!.staves.map((s) => s.staff), [0, 1]);
+    expect(EditScene.of(document, layout, 0, includePiano: true)!.staves.map((s) => s.staff), [0, 1, 2, 3]);
+
+    await open(tester, data: data);
+    await edit(tester);
+    await press(tester, find.byTooltip('その他'));
+    expect(find.text('ピアノも編集対象にする'), findsNothing);
+  });
+
+  test('the drag areas of close notes share the gap between them', () {
+    final rects = splitHitRects(const [Offset(100, 100), Offset(120, 100), Offset(100, 130)], 40);
+    expect(rects[0], const Rect.fromLTRB(80, 80, 110, 115));
+    expect(rects[1].left, 110);
+    expect(rects[2].top, 115);
+    for (var a = 0; a < rects.length; a++) {
+      for (var b = a + 1; b < rects.length; b++) {
+        final shared = rects[a].intersect(rects[b]);
+        expect(shared.width > 0 && shared.height > 0, isFalse);
+      }
+    }
   });
 
   testWidgets('one bar plays by itself without touching the loop or solo', (tester) async {
@@ -253,6 +459,7 @@ void main() {
     expect([h.session.loop, h.session.loopFrom, h.session.loopTo], [true, 1, 1]);
 
     // Only the chosen part.
+    expect(tester.getSize(find.byType(DirectEditorDock)).height, 52);
     await tapAt(tester, 260, 245);
     await press(tester, find.text('全体'));
     calls.clear();

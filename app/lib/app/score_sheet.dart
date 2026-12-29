@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../omr_symbols.dart';
@@ -115,8 +116,9 @@ double? _beat(Object? v) {
 /// zooms to [editMeasure] and its notes are edited on the page.
 class ScoreSheet extends StatefulWidget {
   const ScoreSheet({super.key, required this.session, this.onEditBar, this.showNotes = true,
-    this.editMode = false, this.editMeasure, this.editSelection, this.addNoteMode = false, this.dimOriginalInEdit = true,
-    this.onSelectEditMeasure, this.onSelectNote, this.onDropPitch, this.onDropDuration, this.onAddNoteAt, this.onPreviewPitch});
+    this.editMode = false, this.editMeasure, this.editSelection, this.includePiano = false, this.dimOriginalInEdit = true,
+    this.popover, this.onSelectEditMeasure, this.onSelectNote, this.onClearSelection, this.onDropPitch, this.onDropDuration,
+    this.onAddNoteAt, this.onPreviewPitch});
   final PracticeSession session;
   /// Draw the recognized note heads over the original.
   final bool showNotes;
@@ -125,15 +127,19 @@ class ScoreSheet extends StatefulWidget {
   final bool editMode;
   final int? editMeasure;
   final Selection? editSelection;
-  /// A tap on the staff adds a note there.
-  final bool addNoteMode;
+  /// Edit the piano staves too.
+  final bool includePiano;
+  /// The tools of the chosen note, floated beside it.
+  final Widget? popover;
   final bool dimOriginalInEdit;
   /// A tap on another bar while editing.
   final ValueChanged<int>? onSelectEditMeasure;
   final void Function(int staff, int event, int pitch)? onSelectNote;
+  /// A tap on empty paper of the edited bar.
+  final VoidCallback? onClearSelection;
   final void Function(Selection sel, int step)? onDropPitch;
   final void Function(Selection sel, BeatFraction duration)? onDropDuration;
-  /// [pagePos] is where the new note head goes (page pixels).
+  /// A long press on a staff. [pagePos] is where the new note head goes (page pixels).
   final void Function(int staff, BeatFraction beat, int step, Offset pagePos)? onAddNoteAt;
   final void Function(int sounding, bool piano)? onPreviewPitch;
   @override
@@ -168,14 +174,17 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
   /// The zoom to the edited bar (or back) waits for the next layout.
   bool _zoomPending = false, _unzoomPending = false;
   int _zoomedCount = -1;
+  /// A note is being dragged, or the page panned or pinched: the tools hide.
+  bool _dragging = false, _interacting = false;
+  static const _pianoHint = 'ピアノ伴奏の細かい編集は PC の MuseScore（MusicXML 書き出し→戻す）がおすすめです。右上メニューから一時的に有効にもできます。';
 
   /// The edited bar's geometry, rebuilt only when it changes.
   EditScene? get scene {
     final score = session.score;
     final m = widget.editMeasure;
     if (!widget.editMode || score == null || m == null) return null;
-    final key = (identityHashCode(score), score.revision, m, identityHashCode(session.layout));
-    if (key != _sceneKey) { _sceneKey = key; _scene = EditScene.of(score, session.layout, m); }
+    final key = (identityHashCode(score), score.revision, m, identityHashCode(session.layout), widget.includePiano);
+    if (key != _sceneKey) { _sceneKey = key; _scene = EditScene.of(score, session.layout, m, includePiano: widget.includePiano); }
     return _scene;
   }
 
@@ -214,9 +223,12 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
     final count = session.measureCount;
     if (widget.editMode) {
       // Also after bars were split or joined: the edited bar moved.
-      if (!oldWidget.editMode || oldWidget.editMeasure != widget.editMeasure || count != _zoomedCount) _zoomPending = true;
+      if (!oldWidget.editMode || oldWidget.editMeasure != widget.editMeasure || count != _zoomedCount ||
+          oldWidget.includePiano != widget.includePiano) {
+        _zoomPending = true; _dragging = false;
+      }
     } else if (oldWidget.editMode) {
-      _zoomPending = false; _unzoomPending = true;
+      _zoomPending = false; _unzoomPending = true; _dragging = false; _interacting = false;
     }
     _zoomedCount = count;
   }
@@ -345,22 +357,30 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
     if (MediaQuery.of(context).disableAnimations) { _transform.value = end; } else { _scroll.forward(from: 0); }
   }
 
-  /// The edited bar with a little of its neighbors, as large as fits the width.
+  /// The edited staves of the bar, as large as the width allows.
   void _zoomToBar() {
     final scene = this.scene;
     if (scene == null || _viewport.isEmpty) return;
     final page = scene.view.page;
     final width = _viewport.width - 16, height = _pageHeight(page);
-    final box = boxes[page]?.where((b) => b.measure == widget.editMeasure).firstOrNull;
-    final left = 8 + scene.x0 / scene.view.pageWidth * width, right = 8 + scene.x1 / scene.view.pageWidth * width;
-    final top = _pageTop(page) + (box == null ? scene.top / scene.view.pageHeight : box.system.top) * height;
-    final bottom = _pageTop(page) + (box == null ? scene.bottom / scene.view.pageHeight : box.system.bottom) * height;
+    final unit = width / scene.view.pageWidth;
+    // The clef and key before the first note need no room of their own.
+    var from = scene.x0 + (scene.x1 - scene.x0) * 0.3;
+    for (final st in scene.staves) {
+      for (final event in st.events) { from = math.min(from, event.x - 5 * st.lines.half(event.x)); }
+    }
+    final left = 8 + math.max(from, scene.x0) * unit, right = 8 + scene.x1 * unit;
+    final top = _pageTop(page) + scene.top / scene.view.pageHeight * height;
+    final bottom = _pageTop(page) + scene.bottom / scene.view.pageHeight * height;
     // On wide screens filling the width would blow a staff space past what helps.
-    final space = 2 * scene.staves.first.lines.half(scene.x0) / scene.view.pageWidth * width;
-    final scale = math.min(_viewport.width * 0.88 / ((right - left) * 1.2), 28 / space).clamp(1.2, 5.0);
+    final space = 2 * scene.staves.first.lines.half(scene.x0) * unit;
+    // A strip of each neighbor stays in view, to tap over to it. All the staves
+    // show at once unless that would make a staff space too small to touch.
+    final scale = math.min(math.min(_viewport.width * 0.88 / (right - left), 28 / space),
+      math.max(_viewport.height / (bottom - top), 16 / space)).clamp(1.2, 5.0);
     var x = _viewport.width / 2 - (left + right) / 2 * scale;
     var y = _viewport.height / 2 - (top + bottom) / 2 * scale;
-    // A system taller than the view starts at its top, or at the chosen staff.
+    // Staves taller than the view start at the top, or at the chosen one.
     if ((bottom - top) * scale > _viewport.height) {
       y = 8 - top * scale;
       final anchor = scene.anchorOf(widget.editSelection);
@@ -381,46 +401,72 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
     _follow(force: true);
   }
 
-  /// A tap while editing: a note of the edited bar, a new note, or another bar.
+  /// Page pixels under [local] of the edited page, and per screen pixel.
+  (Offset, double) _pagePoint(EditScene scene, Offset local, Size size) {
+    final k = size.width / scene.view.pageWidth;
+    return (Offset(local.dx / k, local.dy / size.height * scene.view.pageHeight),
+      1 / (k * _transform.value.getMaxScaleOnAxis()));
+  }
+
+  /// A tap while editing: a note of the edited bar, empty paper, or another bar.
   void _onEditTap(int page, Offset local, Size size) {
     final scene = this.scene;
     final score = session.score;
+    final hit = _hit(page, local, size);
     if (scene != null && score != null && page == scene.view.page) {
-      final k = size.width / scene.view.pageWidth;
-      final p = Offset(local.dx / k, local.dy / size.height * scene.view.pageHeight);
-      if (scene.contains(p)) {
-        final reach = 22 / _transform.value.getMaxScaleOnAxis() / k;
-        final note = scene.noteAt(p, reach);
-        if (widget.addNoteMode) {
-          final target = scene.addTarget(p);
-          if (target == null) return;
-          final st = scene.staffOf(target.staff)!;
-          final existing = scene.eventOf(note);
-          // A tap on a printed note of that very line chooses it.
-          final same = note != null && note.staff == target.staff && existing != null && !existing.rest &&
-            existing.heads.any((h) => h.pitch == note.pitch && st.lines.stepAt(h.y, h.x, st.bar.bottomStep) == target.step &&
-              (h.x - p.dx).abs() < 3 * st.lines.half(h.x));
-          if (!same) {
-            HapticFeedback.selectionClick();
-            widget.onAddNoteAt?.call(target.staff, target.beat, target.step, target.head);
-            return;
-          }
-        }
-        if (note == null) return;
+      final (p, px) = _pagePoint(scene, local, size);
+      final inside = scene.contains(p);
+      final note = inside ? scene.noteAt(p, 22 * px) : null;
+      if (note != null) {
         HapticFeedback.selectionClick();
         widget.onSelectNote?.call(note.staff, note.event, note.pitch);
         final event = scene.eventOf(note);
         if (event != null && !event.rest) {
-          widget.onPreviewPitch?.call(event.pitches[note.pitch], '${score.staves[note.staff]['role']}'.startsWith('piano'));
+          widget.onPreviewPitch?.call(event.pitches[note.pitch], isPianoStaff(score, note.staff));
         }
         return;
       }
+      if (scene.onHiddenPiano(p)) { session.notice(_pianoHint); return; }
+      if (inside || hit?.measure == widget.editMeasure) { widget.onClearSelection?.call(); return; }
     }
-    final hit = _hit(page, local, size);
     if (hit != null && hit.measure != widget.editMeasure) {
       HapticFeedback.selectionClick();
       widget.onSelectEditMeasure?.call(hit.measure);
     }
+  }
+
+  /// A long press on a staff of the edited bar adds a note there.
+  void _onEditLongPress(int page, Offset local, Size size) {
+    final scene = this.scene;
+    if (scene == null || session.score == null || page != scene.view.page) return;
+    final (p, px) = _pagePoint(scene, local, size);
+    if (scene.onHiddenPiano(p)) { session.notice(_pianoHint); return; }
+    if (!scene.contains(p) || p.dx < scene.x0 || p.dx > scene.x1) return;
+    final target = scene.addTarget(p);
+    if (target == null) return;
+    final st = scene.staffOf(target.staff)!;
+    if ((p.dy - st.middle(p.dx)).abs() > 12 * st.lines.half(p.dx)) return;
+    final note = scene.noteAt(p, 22 * px);
+    final existing = scene.eventOf(note);
+    // A press on a printed note of that very line chooses it.
+    if (note != null && note.staff == target.staff && existing != null && !existing.rest &&
+        existing.heads.any((h) => h.pitch == note.pitch && st.lines.stepAt(h.y, h.x, st.bar.bottomStep) == target.step &&
+          (h.x - p.dx).abs() < 3 * st.lines.half(h.x))) {
+      widget.onSelectNote?.call(note.staff, note.event, note.pitch);
+      return;
+    }
+    HapticFeedback.mediumImpact();
+    widget.onAddNoteAt?.call(target.staff, target.beat, target.step, target.head);
+  }
+
+  /// While editing, only empty staff space of the bar: a finger resting on a
+  /// head may still start to drag it, and a slow tap elsewhere stays a tap.
+  bool _canLongPress(int page, Offset local, Size size) {
+    if (!widget.editMode) return true;
+    final scene = this.scene;
+    if (scene == null || page != scene.view.page) return false;
+    final (p, px) = _pagePoint(scene, local, size);
+    return scene.contains(p) && !scene.onHead(p, px);
   }
 
   BarBox? _hit(int page, Offset local, Size size) {
@@ -439,6 +485,7 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
   }
 
   void _onLongPress(int page, Offset local, Size size) {
+    if (widget.editMode) return _onEditLongPress(page, local, size);
     final hit = _hit(page, local, size);
     if (hit == null || widget.onEditBar == null) return;
     HapticFeedback.mediumImpact();
@@ -455,6 +502,17 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
     HapticFeedback.selectionClick();
     setState(() { _detached = false; _followed = hit.measure; });
     session.seekToMeasure(hit.measure);
+  }
+
+  /// The chosen note on screen, or null when there is none in view.
+  Offset? _selectedInView(EditScene scene) {
+    final anchor = scene.anchorOf(widget.editSelection);
+    if (anchor == null) return null;
+    final page = scene.view.page;
+    final at = MatrixUtils.transformPoint(_transform.value, Offset(
+      8 + anchor.dx / scene.view.pageWidth * (_viewport.width - 16),
+      _pageTop(page) + anchor.dy / scene.view.pageHeight * _pageHeight(page)));
+    return (Offset.zero & _viewport).contains(at) ? at : null;
   }
 
   @override
@@ -486,8 +544,10 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
           boundaryMargin: EdgeInsets.zero,
           onInteractionStart: (_) {
             _scroll.stop();
+            if (editing) setState(() => _interacting = true);
             if (!editing && session.playing && session.follow) setState(() => _detached = true);
           },
+          onInteractionEnd: (_) { if (_interacting) setState(() => _interacting = false); },
           child: SizedBox(width: size.width, height: _contentHeight, child: Column(children: [
             for (var p = 1; p <= _pages; p++) ...[
               const SizedBox(height: _gap),
@@ -501,10 +561,13 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
                   overlay: scene == null || scene.view.page != p ? null : DirectEditOverlay(score: session.score!, scene: scene,
                     selection: widget.editSelection, transform: _transform, dim: widget.dimOriginalInEdit,
                     playhead: session.prepared && current == widget.editMeasure ? session.barFraction : null,
-                    onDropPitch: widget.onDropPitch, onDropDuration: widget.onDropDuration, onPreviewPitch: widget.onPreviewPitch),
+                    onSelectNote: widget.onSelectNote, onDropPitch: widget.onDropPitch, onDropDuration: widget.onDropDuration,
+                    onPreviewPitch: widget.onPreviewPitch,
+                    onDraggingChanged: (dragging) { if (mounted) setState(() => _dragging = dragging); }),
                   onRetry: () => setState(() { _errors.remove(p); _ensureLoaded(); }),
                   onTap: (local, s) => _onTap(p, local, s),
-                  onLongPress: editing ? null : (local, s) => _onLongPress(p, local, s)),
+                  onLongPress: (local, s) => _onLongPress(p, local, s),
+                  canLongPress: (local, s) => _canLongPress(p, local, s)),
               )),
             ],
           ])),
@@ -519,15 +582,50 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
           style: FilledButton.styleFrom(minimumSize: const Size(44, 40), shape: const StadiumBorder()),
           onPressed: () { setState(() => _detached = false); _follow(force: true); },
           icon: const Icon(Icons.my_location_rounded, size: 18), label: const Text('再生位置に戻る')))),
+        if (editing && widget.popover != null && scene != null && !_dragging && !_interacting)
+          Positioned.fill(child: AnimatedBuilder(animation: _transform, child: widget.popover, builder: (context, child) {
+            final at = _selectedInView(scene);
+            return at == null ? const SizedBox.shrink()
+              : CustomSingleChildLayout(delegate: _PopoverPlacement(at), child: child);
+          })),
       ]);
     });
   }
 }
 
+/// Above the note, or below it near the top edge; always inside the view.
+class _PopoverPlacement extends SingleChildLayoutDelegate {
+  _PopoverPlacement(this.note);
+  final Offset note;
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) => constraints.loosen();
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) {
+    var top = note.dy - childSize.height - 28;
+    if (top < 8) top = math.min(note.dy + 42, math.max(8.0, size.height - childSize.height - 8));
+    return Offset((note.dx - childSize.width / 2).clamp(8.0, math.max(8.0, size.width - childSize.width - 8)), top);
+  }
+
+  @override
+  bool shouldRelayout(_PopoverPlacement old) => old.note != note;
+}
+
+/// A long press that leaves alone the points [allowed] turns down.
+class _SelectiveLongPress extends LongPressGestureRecognizer {
+  bool Function(Offset local)? allowed;
+
+  @override
+  bool isPointerAllowed(PointerDownEvent event) =>
+    (allowed?.call(event.localPosition) ?? true) && super.isPointerAllowed(event);
+}
+
 class _Page extends StatelessWidget {
   const _Page({required this.image, required this.error, required this.cacheWidth, required this.boxes, required this.marks,
     required this.current, required this.fraction, required this.showPlayhead, required this.loopBars,
-    required this.onRetry, required this.onTap, required this.onLongPress, this.editing = false, this.overlay});
+    required this.onRetry, required this.onTap, required this.onLongPress, required this.canLongPress,
+    this.editing = false, this.overlay});
   final Uint8List? image;
   final String? error;
   final int cacheWidth;
@@ -539,7 +637,8 @@ class _Page extends StatelessWidget {
   final Set<int> loopBars;
   final VoidCallback onRetry;
   final void Function(Offset local, Size size) onTap;
-  final void Function(Offset local, Size size)? onLongPress;
+  final void Function(Offset local, Size size) onLongPress;
+  final bool Function(Offset local, Size size) canLongPress;
   /// The bar highlight and playhead give way to the editor's own drawing.
   final bool editing;
   final Widget? overlay;
@@ -547,10 +646,16 @@ class _Page extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = OtotoriColors.of(context);
-    return LayoutBuilder(builder: (context, box) => GestureDetector(
+    return LayoutBuilder(builder: (context, box) => RawGestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTapUp: (d) => onTap(d.localPosition, box.biggest),
-      onLongPressStart: onLongPress == null ? null : (d) => onLongPress!(d.localPosition, box.biggest),
+      gestures: {
+        TapGestureRecognizer: GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(TapGestureRecognizer.new,
+          (r) => r.onTapUp = (d) => onTap(d.localPosition, box.biggest)),
+        _SelectiveLongPress: GestureRecognizerFactoryWithHandlers<_SelectiveLongPress>(_SelectiveLongPress.new,
+          (r) => r
+            ..allowed = ((local) => canLongPress(local, box.biggest))
+            ..onLongPressStart = (d) => onLongPress(d.localPosition, box.biggest)),
+      },
       child: DecoratedBox(
         decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(4),
           boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.08), blurRadius: 6, offset: const Offset(0, 1))]),
