@@ -205,12 +205,12 @@ void main() {
     await press(tester, find.byTooltip('元に戻す'));
     expect(shape(h), ['0+1:64', '1+1:65', '2+2:']);
 
-    await press(tester, pad('♭'));
+    await press(tester, pad('半音下げる'));
     expect(h.session.score!.events(0, 0)[0]['pitches'], [63]);
     expect(find.text('E♭4'), findsOneWidget); // still on the E line
-    await press(tester, pad('♮'));
+    await press(tester, pad('半音上げる'));
     expect(h.session.score!.events(0, 0)[0]['pitches'], [64]);
-    await press(tester, pad('♯'));
+    await press(tester, pad('半音上げる'));
     expect(h.session.score!.events(0, 0)[0]['pitches'], [65]);
     await press(tester, find.byTooltip('元に戻す'));
     expect(h.session.score!.events(0, 0)[0]['pitches'], [64]);
@@ -238,6 +238,46 @@ void main() {
     expect(find.byType(PlayerBar), findsOneWidget);
     expect(overlay(), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  /// Presses [tooltip] once per name, checking the name shown and the pitch heard.
+  Future<void> step(WidgetTester tester, String tooltip, List<(String, int)> expected) async {
+    for (final (name, midi) in expected) {
+      calls.clear();
+      await press(tester, find.byTooltip(tooltip));
+      expect(find.text(name), findsOneWidget);
+      expect(played().last, [midi]);
+    }
+  }
+
+  testWidgets('♯ and ♭ step by semitones, spelled by the direction outside the key', (tester) async {
+    final data = score();
+    (data['staves'] as List)[0]['measures'][0]['events'][0] = note('0', '1', 60, 260, 150);
+    await open(tester, data: data);
+    await edit(tester);
+    await tapAt(tester, 260, 150);
+    await step(tester, '半音上げる', [('C♯4', 61), ('D4', 62), ('D♯4', 63), ('E4', 64), ('F4', 65)]);
+    await step(tester, '半音下げる', [('E4', 64), ('E♭4', 63), ('D4', 62), ('D♭4', 61), ('C4', 60)]);
+    // Coming back up onto a note whose head was last on the D line.
+    await step(tester, '半音下げる', [('B3', 59)]);
+    await step(tester, '半音上げる', [('C4', 60), ('C♯4', 61)]);
+
+    await tapAt(tester, 612, 120);
+    await tapAt(tester, 700, 115);
+    await step(tester, '半音下げる', [('B4', 71), ('B♭4', 70), ('A4', 69), ('A♭4', 68), ('G4', 67), ('G♭4', 66)]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('♯ follows the key signature', (tester) async {
+    final data = score();
+    final first = (data['staves'] as List)[0]['measures'][0] as Map<String, dynamic>;
+    first['key_fifths'] = -1;
+    (first['events'] as List)[0] = note('0', '1', 69, 260, 125);
+    await open(tester, data: data);
+    await edit(tester);
+    await tapAt(tester, 260, 125);
+    await step(tester, '半音上げる', [('B♭4', 70), ('B4', 71)]);
+    await step(tester, '半音下げる', [('B♭4', 70), ('A4', 69)]);
   });
 
   testWidgets('one drag on any note changes its pitch; the right handle its length', (tester) async {

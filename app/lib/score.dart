@@ -251,7 +251,11 @@ class ScoreDocument {
     int? spelling(int bar, int e) {
       if (letter == null) return null;
       final fifths = (this.measure(staff, bar)['key_fifths'] as num?)?.toInt() ?? 0;
-      return spell(after + writtenOffset(staff, bar, e), fifths).letter == letter ? null : letter;
+      final written = after + writtenOffset(staff, bar, e);
+      final s = spell(written, fifths);
+      // A black key foreign to the key keeps its letter, or the printed line would pick one.
+      final plain = s.alter == keyAlteration(s.letter, fifths) || s.alter == 0;
+      return s.letter == letter && plain && spell(written, 0).letter == letter ? null : letter;
     }
     final edits = [for (final t in targets) _PitchChange(identity.partId(staff), identity.measureId(staff, t.measure),
       identity.noteId(staff, t.measure, t.event), identity.pitchId(staff, t.measure, t.event, t.pitch), before, after,

@@ -162,11 +162,15 @@ class DirectNotePopover extends StatelessWidget {
 
     Widget noteRow() {
       final pitches = chosen.pitches;
-      final step = score.noteStep(sel.staff, m, sel.event, sel.pitch, chosen.fifths);
-      final alter = pitches[sel.pitch] + chosen.offset - pitchAtStep(step, 0);
       final piano = isPianoStaff(score, sel.staff);
-      void accidental(int value) => onEdit((doc) => doc.setAccidental(sel.staff, m, sel.event, sel.pitch, value, chosen.fifths),
-        preview: true);
+      final midi = pitches[sel.pitch];
+      // The key's own spelling when it has the note; else sharp going up, flat going down.
+      void semitone(int delta) {
+        final written = midi + delta + chosen.offset;
+        final keyed = spell(written, chosen.fifths);
+        final letter = keyed.alter == keyAlteration(keyed.letter, chosen.fifths) ? null : spell(written, delta).letter;
+        onEdit((doc) => doc.transpose(sel.staff, m, sel.event, sel.pitch, delta, letter: letter), preview: true);
+      }
       return Row(children: [
         Expanded(child: pitches.length > 1
           ? SingleChildScrollView(scrollDirection: Axis.horizontal, child: Row(children: [
@@ -183,8 +187,8 @@ class DirectNotePopover extends StatelessWidget {
         DecoratedBox(
           decoration: BoxDecoration(border: Border.all(color: c.separator), borderRadius: BorderRadius.circular(11)),
           child: Row(mainAxisSize: MainAxisSize.min, children: [
-            for (final (label, value) in const [('♭', -1), ('♮', 0), ('♯', 1)])
-              button(tooltip: label, width: 34, on: alter == value, onTap: () => accidental(value),
+            for (final (label, tooltip, delta) in const [('♭', '半音下げる', -1), ('♯', '半音上げる', 1)])
+              button(tooltip: tooltip, width: 44, onTap: midi + delta >= 0 && midi + delta <= 127 ? () => semitone(delta) : null,
                 child: (color) => Text(label, style: TextStyle(fontSize: 19, height: 1, fontWeight: FontWeight.w700, color: color))),
           ])),
         const SizedBox(width: 4),
