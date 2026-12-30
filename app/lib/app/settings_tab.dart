@@ -6,7 +6,7 @@ import 'scope.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
-const appVersion = '0.3.2';
+const appVersion = '0.3.3';
 
 const _omrChannel = MethodChannel('jp.choiromr.mobile/omr');
 const _scoreChannel = MethodChannel('jp.choiromr.mobile/score');

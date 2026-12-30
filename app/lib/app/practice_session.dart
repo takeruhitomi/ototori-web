@@ -101,10 +101,11 @@ class PracticeSession extends ChangeNotifier {
     if (!identical(_planScore, s) || _planRevision != s.revision || _repeatKey != key) {
       _plan = PlaybackTimelineBuilder().build(s.data);
       _planScore = s; _planRevision = s.revision; _repeatKey = key;
-      _tuning = JustIntonationPlan.build(_plan!.notes); _tunedFor = null;
-      _chords = ChordTimeline.build(_plan!.notes);
+      _tuning = null; _tunedFor = null; _chords = null;
     }
     if (_plan != null && _tunedFor != justIntonation) {
+      // New notes are equal-tempered: nothing to analyze until it is switched on.
+      if (justIntonation) _tuning ??= JustIntonationPlan.build(_plan!.notes);
       _tuning?.applyTo(_plan!.notes, on: justIntonation); _tunedFor = justIntonation;
     }
     return _plan;
@@ -116,10 +117,16 @@ class PracticeSession extends ChangeNotifier {
 
   /// Chord name at [beat] (tonal's best reading of the sung parts: C, Am,
   /// D7/F♯, Csus4…); null where the notes have no name.
-  String? chordLabelAt(double beat) { plan; return _chords?.labelAt(beat); }
+  String? chordLabelAt(double beat) {
+    final p = plan;
+    return p == null ? null : (_chords ??= ChordTimeline.build(p.notes)).labelAt(beat);
+  }
 
   /// A complete major/minor triad sounds at [beat], so just intonation tunes it.
-  bool tunedTriadAt(double beat) { plan; return _tuning?.chordAt(beat) != null; }
+  bool tunedTriadAt(double beat) {
+    final p = plan;
+    return p != null && (_tuning ??= JustIntonationPlan.build(p.notes)).chordAt(beat) != null;
+  }
 
   void setJustIntonation(bool value) {
     justIntonation = value;

@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../image_size.dart';
 import '../omr_symbols.dart';
 import '../score.dart';
 import 'bar_model.dart';
@@ -165,7 +166,7 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
   Map? _boxesLayout;
   int _boxesCount = -1;
   int _boxesRevision = -1;
-  Map<int, List<NoteMark>> _marks = const {};
+  final _marksByPage = <int, List<NoteMark>>{};
   ScoreDocument? _marksScore;
   Map? _marksLayout;
   int _marksRevision = -1;
@@ -188,15 +189,17 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
     return _scene;
   }
 
-  /// Recognized heads by page, rebuilt only when the score changes.
-  Map<int, List<NoteMark>> get marks {
+  /// Recognized heads of one page, computed when the page comes near the view
+  /// and kept until the score changes.
+  List<NoteMark> _marksFor(int page) {
     final score = session.score;
-    if (score == null) return const {};
+    if (score == null) return const [];
     if (!identical(score, _marksScore) || score.revision != _marksRevision || !identical(session.layout, _marksLayout)) {
-      _marks = noteMarks(score, session.layout);
+      _marksByPage.clear();
       _marksScore = score; _marksRevision = score.revision; _marksLayout = session.layout;
     }
-    return _marks;
+    if ((page - _visiblePage).abs() > 2) return const [];
+    return _marksByPage[page] ??= noteMarksForPage(score, session.layout, page);
   }
 
   PracticeSession get session => widget.session;
@@ -279,7 +282,11 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
 
   void _sessionChanged() {
     if (!mounted) return;
-    if (session.sourceHash != _hash) { setState(_resetForScore); }
+    if (session.sourceHash != _hash) {
+      setState(_resetForScore);
+      // The view may not move, so nothing else would ask for the new pages.
+      WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted) _ensureLoaded(); });
+    }
     if (!widget.editMode) _follow();
   }
 
@@ -297,12 +304,17 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
   void _ensureLoaded() {
     final hash = _hash;
     if (hash == null) return;
-    for (var p = _visiblePage - 1; p <= _visiblePage + 1; p++) {
-      if (p < 1 || p > _pages || _images.containsKey(p) || _loading.contains(p) || _errors.containsKey(p)) continue;
+    // Keep a window of pages for scrolling back and forth.
+    _images.removeWhere((p, _) => (p - _visiblePage).abs() > 4);
+    void load(int p) {
+      if (p < 1 || p > _pages || _images.containsKey(p) || _loading.contains(p) || _errors.containsKey(p)) return;
       _load(hash, p);
     }
-    // Keep a small window of decoded pages.
-    _images.removeWhere((p, _) => (p - _visiblePage).abs() > 2);
+    // The page on screen first, on its own; its neighbors once it is there.
+    load(_visiblePage);
+    if (!_images.containsKey(_visiblePage) && !_errors.containsKey(_visiblePage)) return;
+    load(_visiblePage + 1);
+    load(_visiblePage - 1);
   }
 
   Future<void> _load(String hash, int page) async {
@@ -310,12 +322,7 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
     try {
       final image = await _channel.invokeMethod<Uint8List>('renderSourcePage', {'hash': hash, 'page': page - 1});
       if (image == null || image.isEmpty) throw const FormatException('原譜画像がありません。');
-      var ratio = _aspect(page);
-      if (image.length >= 24 && image[0] == 137 && image[1] == 80) {
-        final header = ByteData.sublistView(image);
-        final w = header.getUint32(16), h = header.getUint32(20);
-        if (w > 0 && h > 0) ratio = w / h;
-      }
+      final ratio = imageAspectRatio(image) ?? _aspect(page);
       if (!mounted || hash != _hash) return;
       setState(() { _images[page] = image; _aspects[page] = ratio; });
     } on PlatformException catch (e) {
@@ -324,7 +331,13 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
       if (mounted && hash == _hash) setState(() => _errors[page] = e.message);
     } catch (_) {
       if (mounted && hash == _hash) setState(() => _errors[page] = '原譜を表示できませんでした。');
-    } finally { _loading.remove(page); }
+    } finally {
+      // After a switch of score, _loading belongs to the new one.
+      if (hash == _hash) {
+        _loading.remove(page);
+        if (mounted && page == _visiblePage) _ensureLoaded();
+      }
+    }
   }
 
   /// Scrolls so the system holding the current bar is in view.
@@ -556,7 +569,7 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
                 child: _Page(
                   image: _images[p], error: _errors[p], cacheWidth: (size.width * MediaQuery.devicePixelRatioOf(context)).round(),
                   boxes: boxes[p] ?? const [], current: current,
-                  marks: widget.showNotes && !editing ? marks[p] ?? const [] : const [], fraction: session.barFraction,
+                  marks: widget.showNotes && !editing ? _marksFor(p) : const [], fraction: session.barFraction,
                   showPlayhead: session.prepared, loopBars: loopBars, editing: editing,
                   overlay: scene == null || scene.view.page != p ? null : DirectEditOverlay(score: session.score!, scene: scene,
                     selection: widget.editSelection, transform: _transform, dim: widget.dimOriginalInEdit,

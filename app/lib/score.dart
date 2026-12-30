@@ -126,6 +126,8 @@ class ScoreDocument {
         return [single(entry)];
       }).toList();
       final undo = read(history['undo']), redo = read(history['redo']);
+      // Nothing to validate: the deep copy would cost as much as the parse.
+      if (undo.isEmpty && redo.isEmpty) return score;
       // Replay both directions on a copy before exposing history to the editor.
       final copyData = jsonDecode(jsonEncode(data)) as Map<String, dynamic>;
       final copy = ScoreDocument._(copyData, ProjectIdentity(copyData, score.identity.toJson()));

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'image_size.dart';
 
 /// Displays the immutable PDF snapshot, independently of the active OMR job.
 class ScoreReference extends StatefulWidget {
@@ -40,14 +41,9 @@ class _ScoreReferenceState extends State<ScoreReference> {
     try {
       final image = await _channel.invokeMethod<Uint8List>('renderSourcePage', {'hash': widget.hash, 'page': widget.page - 1});
       if (image == null || image.isEmpty) throw const FormatException('原譜画像がありません。');
-      // The PDF adapter returns PNG. Read its IHDR dimensions without decoding
-      // a second full bitmap alongside the Image widget.
-      var ratio = 1 / 1.414;
-      if (image.length >= 24 && image[0] == 137 && image[1] == 80 && image[2] == 78 && image[3] == 71) {
-        final header = ByteData.sublistView(image);
-        final width = header.getUint32(16), height = header.getUint32(20);
-        if (width > 0 && height > 0) ratio = width / height;
-      }
+      // The PDF adapter returns PNG (Android) or JPEG (web). Read the header
+      // without decoding a second full bitmap alongside the Image widget.
+      final ratio = imageAspectRatio(image) ?? 1 / 1.414;
       if (mounted && token == generation) setState(() { bytes = image; aspect = ratio; });
     } on PlatformException catch (e) {
       if (mounted && token == generation) setState(() => error = e.message ?? '原譜を表示できませんでした。');

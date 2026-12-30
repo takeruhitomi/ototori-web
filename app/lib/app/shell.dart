@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'app_settings.dart';
 import 'conversion.dart';
@@ -94,6 +95,7 @@ class _HomeShellState extends State<HomeShell> {
         if (replace != null && session.projectId == replace) { await session.save(quiet: true); await session.close(); }
         final id = await library.accept(project, replace: replace);
         final title = '${project.document.data['title'] ?? '曲'}';
+        await _openingTask; // A song tapped meanwhile must not swallow this one.
         await openProject(id);
         _snack(replace != null ? '「$title」を受け取った内容に置き換えました。' : '「$title」をライブラリに追加しました。');
       }
@@ -111,6 +113,7 @@ class _HomeShellState extends State<HomeShell> {
     conversion.dispose();
     session.dispose();
     library.dispose();
+    _opening.dispose();
     super.dispose();
   }
 
@@ -140,18 +143,31 @@ class _HomeShellState extends State<HomeShell> {
     setState(() => tab = next);
   }
 
-  Future<void> openProject(String id) async {
+  final _opening = ValueNotifier<String?>(null);
+  Future<void>? _openingTask;
+
+  /// One song loads at a time: taps while it does are ignored.
+  Future<void> openProject(String id) => _openingTask ??= _open(id).whenComplete(() => _openingTask = null);
+
+  Future<void> _open(String id) async {
     try {
-      if (session.projectId != id) await session.openProject(id);
+      if (session.projectId != id) {
+        _opening.value = id;
+        // Show the tapped row as loading before reading and parsing block the page.
+        if (SchedulerBinding.instance.framesEnabled) await SchedulerBinding.instance.endOfFrame;
+        if (!mounted) return;
+        await session.openProject(id);
+      }
       if (mounted) setState(() => tab = OtotoriTab.practice);
     } on PlatformException catch (e) { _snack(e.message ?? '楽譜を開けませんでした。'); }
     on FormatException catch (e) { _snack(e.message); }
+    finally { if (mounted) _opening.value = null; }
   }
 
   @override
   Widget build(BuildContext context) {
     return OtotoriScope(
-      session: session, library: library, conversion: conversion, settings: widget.settings, select: select, openProject: openProject,
+      session: session, library: library, conversion: conversion, settings: widget.settings, select: select, openProject: openProject, opening: _opening,
       child: Scaffold(
         body: IndexedStack(index: tab.index, children: [
           // Hidden tabs keep their state but stop animating.

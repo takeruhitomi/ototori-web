@@ -356,46 +356,72 @@ Map<int, List<NoteMark>> noteMarks(ScoreDocument score, Map? layout) {
   final count = score.staves.isEmpty ? 0 : score.measures(0).length;
   for (var m = 0; m < count; m++) {
     final view = BarView.of(score, layout, m);
-    if (!view.placed) continue;
-    final marks = result.putIfAbsent(view.page, () => []);
-    final w = view.pageWidth, h = view.pageHeight;
-    for (final st in view.staves) {
-      final lines = st.lines;
-      if (lines == null || m >= score.measures(st.staff).length) continue;
-      // Accidentals as engraved: shown where the alteration of a line or
-      // space changes within the bar.
-      final inEffect = <int, int>{};
-      final barLength = score.barLength(st.staff, m);
-      final length = barLength.numerator / barLength.denominator;
-      for (final e in view.order(st.staff)) {
-        final event = score.event(st.staff, m, e);
-        final start = ScoreDocument.beat(event['onset']) / length;
-        final end = event['grace'] == true ? start : start + ScoreDocument.beat(event['duration']) / length;
-        if ((event['pitches'] as List).isEmpty) {
-          final x = view.xOf(st.staff, e);
-          if (x != null && event['inferred_rest'] != true) {
-            final half = lines.half(x);
-            marks.add(NoteMark(Offset(x / w, lines.line(2, x) / h), Size(3.2 * half / w, 1.5 * half / h), const [], '',
-              measure: m, start: start, end: end, rest: true));
-          }
-          continue;
+    if (view.placed) _addMarks(result.putIfAbsent(view.page, () => []), view);
+  }
+  return result;
+}
+
+/// [noteMarks] of one page, without looking at the other pages' bars.
+List<NoteMark> noteMarksForPage(ScoreDocument score, Map? layout, int page) {
+  final marks = <NoteMark>[];
+  final count = score.staves.isEmpty ? 0 : score.measures(0).length;
+  for (var m = 0; m < count; m++) {
+    if (_pageOf(score, m) != page) continue;
+    final view = BarView.of(score, layout, m);
+    if (view.placed) _addMarks(marks, view);
+  }
+  return marks;
+}
+
+/// The page [BarView.of] puts bar [m] on.
+int _pageOf(ScoreDocument score, int m) {
+  for (var s = 0; s < score.staves.length; s++) {
+    final page = m < score.measures(s).length ? score.measure(s, m)['page'] as int? : null;
+    if (page != null) return page;
+  }
+  return 1;
+}
+
+/// Appends the marks of one bar.
+void _addMarks(List<NoteMark> marks, BarView view) {
+  final score = view.score;
+  final m = view.measure;
+  final w = view.pageWidth, h = view.pageHeight;
+  for (final st in view.staves) {
+    final lines = st.lines;
+    if (lines == null || m >= score.measures(st.staff).length) continue;
+    // Accidentals as engraved: shown where the alteration of a line or
+    // space changes within the bar.
+    final inEffect = <int, int>{};
+    final barLength = score.barLength(st.staff, m);
+    final length = barLength.numerator / barLength.denominator;
+    for (final e in view.order(st.staff)) {
+      final event = score.event(st.staff, m, e);
+      final start = ScoreDocument.beat(event['onset']) / length;
+      final end = event['grace'] == true ? start : start + ScoreDocument.beat(event['duration']) / length;
+      if ((event['pitches'] as List).isEmpty) {
+        final x = view.xOf(st.staff, e);
+        if (x != null && event['inferred_rest'] != true) {
+          final half = lines.half(x);
+          marks.add(NoteMark(Offset(x / w, lines.line(2, x) / h), Size(3.2 * half / w, 1.5 * half / h), const [], '',
+            measure: m, start: start, end: end, rest: true));
         }
-        for (final head in view.heads(st.staff, e)) {
-          final half = lines.half(head.x);
-          final step = head.step;
-          final alter = head.written - pitchAtStep(step, 0);
-          final before = inEffect[step] ?? keyAlteration(step % 7, st.fifths);
-          inEffect[step] = alter;
-          final sign = alter == before ? '' : switch (alter) { 1 => '♯', -1 => '♭', 2 => '𝄪', -2 => '𝄫', _ => '♮' };
-          final ledgers = <double>[
-            for (var s = st.bottomStep - 2; s >= step; s -= 2) lines.yOf(s, head.x, st.bottomStep) / h,
-            for (var s = st.bottomStep + 10; s <= step; s += 2) lines.yOf(s, head.x, st.bottomStep) / h,
-          ];
-          marks.add(NoteMark(Offset(head.x / w, head.y / h), Size(3.0 * half / w, 2.4 * half / h), ledgers, sign,
-            suspect: head.suspect, measure: m, start: start, end: end));
-        }
+        continue;
+      }
+      for (final head in view.heads(st.staff, e)) {
+        final half = lines.half(head.x);
+        final step = head.step;
+        final alter = head.written - pitchAtStep(step, 0);
+        final before = inEffect[step] ?? keyAlteration(step % 7, st.fifths);
+        inEffect[step] = alter;
+        final sign = alter == before ? '' : switch (alter) { 1 => '♯', -1 => '♭', 2 => '𝄪', -2 => '𝄫', _ => '♮' };
+        final ledgers = <double>[
+          for (var s = st.bottomStep - 2; s >= step; s -= 2) lines.yOf(s, head.x, st.bottomStep) / h,
+          for (var s = st.bottomStep + 10; s <= step; s += 2) lines.yOf(s, head.x, st.bottomStep) / h,
+        ];
+        marks.add(NoteMark(Offset(head.x / w, head.y / h), Size(3.0 * half / w, 2.4 * half / h), ledgers, sign,
+          suspect: head.suspect, measure: m, start: start, end: end));
       }
     }
   }
-  return result;
 }

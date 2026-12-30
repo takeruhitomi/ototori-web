@@ -508,14 +508,21 @@ export async function storageSummary() {
   return { ...summary, quotaBytes: estimate?.quota ?? null, usageBytes: estimate?.usage ?? null };
 }
 
-/** Deletes the PDFs and recognition pages that nothing refers to. */
-export async function cleanupOrphans() {
-  return transaction(['projectScores', 'conversions', 'pdfs', 'recognition'], 'readwrite', async (stores) => {
+/**
+ * Deletes the PDFs and recognition pages that nothing refers to. onRemovedPdfs
+ * gets the deleted PDF hashes once the deletion has committed.
+ */
+export async function cleanupOrphans({ onRemovedPdfs } = {}) {
+  let removed = [];
+  const counts = await transaction(['projectScores', 'conversions', 'pdfs', 'recognition'], 'readwrite', async (stores) => {
     const orphans = await findOrphans(stores);
+    removed = orphans.pdfs;
     await Promise.all([
       ...orphans.pdfs.map((hash) => done(stores.pdfs.delete(hash))),
       ...orphans.recognitionKeys.map((key) => done(stores.recognition.delete(key))),
     ]);
     return { removedPdfs: orphans.pdfs.length, removedRecognitionPages: orphans.recognitionKeys.length };
   });
+  if (removed.length) onRemovedPdfs?.(removed);
+  return counts;
 }

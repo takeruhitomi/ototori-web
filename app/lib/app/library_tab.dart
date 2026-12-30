@@ -91,7 +91,7 @@ class _LibraryTabState extends State<LibraryTab> {
     final scope = OtotoriScope.of(context);
     final library = scope.library;
     final c = OtotoriColors.of(context);
-    return ListenableBuilder(listenable: Listenable.merge([library, scope.session]), builder: (context, _) {
+    return ListenableBuilder(listenable: Listenable.merge([library, scope.session, scope.opening]), builder: (context, _) {
       final q = _query.trim().toLowerCase();
       final entries = q.isEmpty ? library.entries : library.entries.where((e) => e.title.toLowerCase().contains(q)).toList();
       final empty = library.loaded && library.entries.isEmpty;
@@ -134,7 +134,7 @@ class _LibraryTabState extends State<LibraryTab> {
               confirmDismiss: (_) async { await _delete(e); return false; },
               background: Container(color: c.destructive, alignment: Alignment.centerRight, padding: const EdgeInsets.only(right: 24),
                 child: const Icon(Icons.delete_rounded, color: Colors.white)),
-              child: _EntryRow(entry: e, open: scope.session.projectId == e.id,
+              child: _EntryRow(entry: e, open: scope.session.projectId == e.id, loading: scope.opening?.value == e.id,
                 onTap: () => scope.openProject(e.id), onMore: () => _actions(e)),
             ),
           ])),
@@ -146,9 +146,9 @@ class _LibraryTabState extends State<LibraryTab> {
 }
 
 class _EntryRow extends StatelessWidget {
-  const _EntryRow({required this.entry, required this.open, required this.onTap, required this.onMore});
+  const _EntryRow({required this.entry, required this.open, required this.loading, required this.onTap, required this.onMore});
   final LibraryEntry entry;
-  final bool open;
+  final bool open, loading;
   final VoidCallback onTap, onMore;
 
   static String _date(DateTime d) {
@@ -171,7 +171,10 @@ class _EntryRow extends StatelessWidget {
     final status = [if (open) '練習中', if (entry.warnings > 0) '要確認${entry.warnings}件'];
     return InkWell(onTap: onTap, child: Padding(padding: const EdgeInsets.fromLTRB(16, 12, 4, 12), child: Row(children: [
       Container(width: 44, height: 44, decoration: BoxDecoration(color: c.tile, borderRadius: BorderRadius.circular(10)),
-        child: Icon(open ? Icons.graphic_eq_rounded : Icons.music_note_rounded, color: c.tileIcon)),
+        child: loading
+          ? Center(child: SizedBox(width: 22, height: 22,
+              child: CircularProgressIndicator(strokeWidth: 2.5, color: c.tileIcon, semanticsLabel: '読み込み中')))
+          : Icon(open ? Icons.graphic_eq_rounded : Icons.music_note_rounded, color: c.tileIcon)),
       const SizedBox(width: 12),
       Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text(entry.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: text.titleMedium),

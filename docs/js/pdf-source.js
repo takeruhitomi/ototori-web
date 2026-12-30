@@ -6,6 +6,7 @@
 import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 import * as storage from './storage.js';
 import * as files from './files.js';
+import * as pageCache from './page-cache.js';
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL('../vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
 
@@ -112,9 +113,9 @@ function renderScale(dpi) {
   };
 }
 
-async function png(canvas) {
+async function encode(canvas, type, quality) {
   const blob = await new Promise((resolve, reject) =>
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('画像を作れませんでした。'))), 'image/png'));
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('画像を作れませんでした。'))), type, quality));
   return new Uint8Array(await blob.arrayBuffer());
 }
 
@@ -130,12 +131,28 @@ function scaled(canvas, maxSide) {
   return small;
 }
 
-/** The original page as PNG for the practice screen (long side ≤ 1600 px, ≤ 2x). */
-export async function renderSourcePage(hash, page) {
-  const doc = await loadDocument(hash);
-  const canvas = await drawPage(doc, page, (w, h) => Math.min(2, 1600 / Math.max(w, h)));
-  try { return await png(canvas); } finally { canvas.width = canvas.height = 0; }
+/** The original page as JPEG for the practice screen (long side ≤ 1600 px, ≤ 2x), cached. */
+export function renderSourcePage(hash, page) {
+  return pageCache.cachedPage(hash, page, async () => {
+    const doc = await loadDocument(hash);
+    const canvas = await drawPage(doc, page, (w, h) => Math.min(2, 1600 / Math.max(w, h)));
+    // JPEG encodes several times faster than PNG and is far smaller.
+    try { return await encode(canvas, 'image/jpeg', 0.88); } finally { canvas.width = canvas.height = 0; }
+  });
 }
+
+/** Drops the open document and the cached pages of deleted PDFs. */
+export async function evictPageCache(hashes) {
+  for (const hash of hashes) {
+    const doc = documents.get(hash);
+    if (!doc || current?.hash === hash) continue;
+    documents.delete(hash);
+    doc.then((d) => d.destroy()).catch(() => {});
+  }
+  await pageCache.evictPageCache(hashes);
+}
+
+export const clearPageCache = () => pageCache.clearPageCache();
 
 /** Android's renderPage diagnostics: full-size render, small PNG preview. */
 export async function renderPreview(page, dpi) {
@@ -145,7 +162,7 @@ export async function renderPreview(page, dpi) {
   const canvas = await drawPage(doc, page, renderScale(dpi));
   const elapsedMs = Math.round(performance.now() - started);
   try {
-    const preview = await png(scaled(canvas, 1200));
+    const preview = await encode(scaled(canvas, 1200), 'image/png');
     return { width: canvas.width, height: canvas.height, elapsedMs, pssBytes: 0,
       bitmapBytes: canvas.width * canvas.height * 4, preview };
   } finally { canvas.width = canvas.height = 0; }

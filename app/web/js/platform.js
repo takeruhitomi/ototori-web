@@ -34,6 +34,11 @@ const guarded = (code, prefix, fn) => async (args) => {
   }
 };
 
+/** Orphan cleanup, also forgetting the rendered pages of the deleted PDFs (in the background). */
+const cleanupOrphans = () => storage.cleanupOrphans({
+  onRemovedPdfs: (hashes) => { pdfSource.evictPageCache(hashes).catch((e) => console.warn('evictPageCache', e)); },
+});
+
 const handlers = {
   'jp.choiromr.mobile/incoming': {
     takeIncomingProject: () => files.takeIncomingProject(),
@@ -76,13 +81,13 @@ const handlers = {
     saveProject: guarded('project', '楽譜の保存・読み込みに失敗しました', ({ id, text }) => storage.saveProject(id ?? null, text)),
     deleteProject: guarded('project', '楽譜の保存・読み込みに失敗しました', async ({ id }) => {
       const existed = await storage.deleteProject(id);
-      if (!conversion.busy()) storage.cleanupOrphans().catch((e) => console.warn('cleanupOrphans', e));
+      if (!conversion.busy()) cleanupOrphans().catch((e) => console.warn('cleanupOrphans', e));
       return existed;
     }),
     storageSummary: guarded('storage', '保存状況を確認できません', () => storage.storageSummary()),
     cleanupStorage: guarded('storage', '保存データを整理できません', () => {
       if (conversion.busy()) fail('storage', '認識の実行中は保存データを整理できません。');
-      return storage.cleanupOrphans();
+      return cleanupOrphans();
     }),
     pick: guarded('open', '楽譜を開けません', () => files.pickScoreJson()),
     pickMusicXml: guarded('open', 'MusicXMLを開けません', () => files.pickMusicXml()),
