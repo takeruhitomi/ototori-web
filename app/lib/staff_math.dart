@@ -75,7 +75,7 @@ String stepName(int step, int midi) {
 
 /// The key's pitch on a step.
 int pitchAtStep(int step, int fifths) {
-  final letter = step % 7, octave = step ~/ 7;
+  final letter = step % 7, octave = (step - letter) ~/ 7;
   return (octave + 1) * 12 + _naturals[letter] + keyAlteration(letter, fifths);
 }
 

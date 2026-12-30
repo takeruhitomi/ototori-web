@@ -59,7 +59,7 @@ try {
     git diff --cached --quiet
     if ($LASTEXITCODE -eq 0) { Write-Host '変更はありません。'; return }
     $msgFile = New-TemporaryFile
-    [IO.File]::WriteAllText($msgFile, "$Message`n`nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($msgFile, "$Message`n", [Text.UTF8Encoding]::new($false))
     git commit -q -F $msgFile 2>$null
     if ($LASTEXITCODE -ne 0) { throw 'git commit に失敗しました。' }
     Remove-Item $msgFile

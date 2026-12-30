@@ -69,9 +69,9 @@ class ScoreDocument {
 
   String encodeProject() {
     // Version 3 (pitch changes) and 4 (bar contents) stay readable by earlier
-    // app versions; 5 is needed only for split or merged bars.
+    // app versions; 5 is needed for split or merged bars, repeats, clefs and keys.
     bool has(bool Function(_Edit e) test) => [..._undo, ..._redo].any((batch) => batch.any(test));
-    final version = has((e) => e is _MeasureStructureEdit || e is _RepeatSettingsEdit) ? 5 : has((e) => e is _BarReplace) ? 4 : 3;
+    final version = has((e) => e is _MeasureStructureEdit || e is _RepeatSettingsEdit || e is _NotationEdit) ? 5 : has((e) => e is _BarReplace) ? 4 : 3;
     List<dynamic> json(List<List<_Edit>> history) => [for (final batch in history) [for (final e in batch) e.toJson()]];
     return jsonEncode({...data,
       '_choir_mobile_document': identity.toJson(),
@@ -98,6 +98,7 @@ class ScoreDocument {
         if (value['kind'] == 'bar') return _BarReplace.fromJson(value);
         if (value['kind'] == 'measures' && version >= 5) return _MeasureStructureEdit.fromJson(value);
         if (value['kind'] == 'repeats' && version >= 5) return _RepeatSettingsEdit.fromJson(value);
+        if (value['kind'] == 'notation' && version >= 5) return _NotationEdit.fromJson(value);
         if (value['kind'] != null) throw const FormatException('編集履歴の形式が不正です。');
         int? letter(Object? v) {
           if (v != null && (v is! int || v < 0 || v > 6)) throw const FormatException('編集履歴の音名が不正です。');
@@ -174,14 +175,18 @@ class ScoreDocument {
     return null;
   }
 
-  /// Step of the bottom staff line in bar [m], from its clef.
-  int bottomStep(int staff, int m) {
+  /// The clef in effect in bar [m]: its own, the staff's or the part's usual one.
+  String clefOf(int staff, int m) {
     final part = staves[staff] as Map;
     final own = '${measure(staff, m)['clef'] ?? ''}', common = '${part['clef'] ?? ''}';
-    final clef = own.isNotEmpty ? own : common.isNotEmpty ? common
+    return own.isNotEmpty ? own : common.isNotEmpty ? common
       : RegExp('bass|バス|lh', caseSensitive: false).hasMatch('${part['voice_type']} ${part['name']} ${part['role']}') ? 'F' : 'G';
-    return clefBottom(clef.substring(0, 1));
   }
+
+  int fifthsOf(int staff, int m) => (measure(staff, m)['key_fifths'] as num?)?.toInt() ?? 0;
+
+  /// Step of the bottom staff line in bar [m], from its clef.
+  int bottomStep(int staff, int m) => clefBottom(clefOf(staff, m).substring(0, 1));
 
   /// The staff step a note is drawn on: the key's spelling, or the printed
   /// line for a black key that could be written on either neighbor.
@@ -199,7 +204,8 @@ class ScoreDocument {
   }
 
   /// Written minus sounding pitch for a staff's note heads: from a recognized
-  /// head when one exists, otherwise from the staff's octave shift.
+  /// head when one exists, otherwise from the octave shift of the bar (set
+  /// where a new clef differs from the staff's) or of the staff.
   int writtenOffset(int staff, int m, [int? near]) {
     int? from(Map e) {
       final pitches = e['pitches'] as List;
@@ -209,7 +215,7 @@ class ScoreDocument {
     }
     if (near != null) { final own = from(event(staff, m, near)); if (own != null) return own; }
     for (final e in events(staff, m)) { final o = from(e as Map); if (o != null) return o; }
-    final shift = (staves[staff] as Map)['octave_shift'];
+    final shift = measure(staff, m)['octave_shift'] ?? (staves[staff] as Map)['octave_shift'];
     return shift is int ? -12 * shift : 0;
   }
 
@@ -915,6 +921,124 @@ class ScoreDocument {
     _push([edit]);
   }
 
+  // ------------------------------------------------- clefs and key signatures
+
+  static const clefs = ['G', 'G8vb', 'G8va', 'F', 'C'];
+
+  /// Reads bars [fromMeasure] to [toMeasure] of a staff in another clef: every
+  /// note stays on its line or space and keeps its accidental, and its pitch
+  /// follows. Heads stay where they are on the page.
+  void setClefRange(int staff, int fromMeasure, int toMeasure, String newClef) {
+    if (!clefs.contains(newClef)) throw const FormatException('音部記号が不正です。');
+    if (staff < 0 || staff >= staves.length) throw const FormatException('パートがありません。');
+    _checkBars(fromMeasure, toMeasure, measures(staff).length);
+    _renotate([staff], fromMeasure, toMeasure, clef: newClef);
+  }
+
+  /// Reads bars [fromMeasure] to [toMeasure] of every staff (or only [staff])
+  /// in another key: notes without an accidental follow it on their line, notes
+  /// with one keep their pitch.
+  void setKeySignatureRange(int fromMeasure, int toMeasure, int newFifths, {int? staff}) {
+    if (newFifths < -7 || newFifths > 7) throw const FormatException('調号が不正です。');
+    if (staff != null && (staff < 0 || staff >= staves.length)) throw const FormatException('パートがありません。');
+    _checkBars(fromMeasure, toMeasure, staff == null ? _barCount : measures(staff).length);
+    _renotate([if (staff != null) staff else for (var s = 0; s < staves.length; s++) s], fromMeasure, toMeasure, fifths: newFifths);
+  }
+
+  static void _checkBars(int from, int to, int count) {
+    if (from < 0 || from > to || to >= count) throw const FormatException('小節の範囲が不正です。');
+  }
+
+  void _renotate(List<int> targets, int from, int to, {String? clef, int? fifths}) {
+    // Everything is worked out before anything changes: notes without heads
+    // take their octave from their neighbours.
+    final edit = _NotationEdit([for (final s in targets) _renotated(s, from, to, clef, fifths)]
+      .where((s) => !s.isEmpty).toList());
+    if (edit.staves.isEmpty) return;
+    identity.checkRevision();
+    edit.apply(this);
+    _push([edit]);
+  }
+
+  _StaffNotation _renotated(int staff, int from, int to, String? clef, int? fifths) {
+    final part = staves[staff] as Map;
+    final last = math.min(to, measures(staff).length - 1);
+    final shift = clef == null ? 0 : clef.contains('8vb') ? -1 : clef.contains('8va') ? 1 : 0;
+    final partBefore = _Fields.of(part, _StaffNotation.partKeys), partAfter = {...partBefore};
+    if (clef != null && from == 0 && last == measures(staff).length - 1) {
+      partAfter['clef'] = clef;
+      if (shift != 0 || part.containsKey('octave_shift')) partAfter['octave_shift'] = shift;
+    }
+    final bars = <_Fields>[];
+    // Note ID -> its fields as they will be.
+    final notes = <String, Map<String, dynamic>>{};
+    for (var m = from; m <= last; m++) {
+      final bar = measure(staff, m);
+      final before = _Fields.of(bar, _StaffNotation.barKeys), after = {...before};
+      if (clef != null) {
+        after['clef'] = clef;
+        if (shift == (partAfter['octave_shift'] ?? 0)) { after.remove('octave_shift'); } else { after['octave_shift'] = shift; }
+      }
+      if (fifths != null) after['key_fifths'] = fifths;
+      bars.add(_Fields(identity.measureId(staff, m), before, after));
+
+      final oldFifths = fifthsOf(staff, m), newFifths = fifths ?? oldFifths;
+      final oldBottom = bottomStep(staff, m), newBottom = clef == null ? oldBottom : clefBottom(clef.substring(0, 1));
+      final lines = StaffLines.of(bar['bounds']);
+      for (var e = 0; e < events(staff, m).length; e++) {
+        final note = event(staff, m, e);
+        final pitches = note['pitches'] as List;
+        if (pitches.isEmpty) continue;
+        final offset = writtenOffset(staff, m, e), newOffset = clef == null ? offset : -12 * shift;
+        final heads = headsInPitchOrder(note);
+        final next = _StaffNotation.noteFields(note);
+        final sounding = <int>[], spelling = <String, dynamic>{};
+        for (var p = 0; p < pitches.length; p++) {
+          final step = noteStep(staff, m, e, p, oldFifths), newStep = newBottom + step - oldBottom;
+          final alter = (pitches[p] as int) + offset - pitchAtStep(step, 0);
+          final written = alter == keyAlteration(step % 7, oldFifths) ? pitchAtStep(newStep, newFifths) : pitchAtStep(newStep, 0) + alter;
+          final value = (written - newOffset).clamp(0, 127);
+          sounding.add(value);
+          var chosen = spell(written, newFifths).letter != newStep % 7;
+          if (heads != null) {
+            final head = heads[p];
+            final at = ((note['place'] as Map)['heads'] as List).indexWhere((h) => identical(h, head));
+            (next['heads'] as List)[at] = written;
+            // A head an earlier edit left on another line must not decide the letter.
+            if (lines != null) {
+              final x = (head['x'] as num?)?.toDouble() ?? _xOf(note) ?? lines.x0;
+              final printed = lines.stepAt((head['y'] as num).toDouble(), x, newBottom);
+              chosen = chosen || drawnStep(written, newFifths, printed) != newStep;
+            }
+          }
+          if (chosen) spelling['$value'] = newStep % 7;
+        }
+        next['pitches'] = sounding;
+        if (spelling.isEmpty) { next.remove('spelling'); } else { next['spelling'] = spelling; }
+        notes[identity.noteId(staff, m, e)] = next;
+      }
+    }
+
+    // Ties that no longer join equal pitches are removed on both sides.
+    final kept = {'tie_start': <String>{}, 'tie_stop': <String>{}}, lost = {'tie_start': <String>{}, 'tie_stop': <String>{}};
+    for (final (a, b) in _tiePairs(staff, from, last)) {
+      final start = identity.noteId(staff, a.measure, a.event), stop = identity.noteId(staff, b.measure, b.event);
+      int pitch(String id, _TieNote n) => ((notes[id] ?? n.note)['pitches'] as List)[n.pitch] as int;
+      final into = pitch(start, a) == pitch(stop, b) ? kept : lost;
+      into['tie_start']!.add(start);
+      into['tie_stop']!.add(stop);
+    }
+    Map<String, dynamic> fieldsNow(String id) {
+      final at = identity.whereIs(id)!;
+      return _StaffNotation.noteFields(event(staff, at.measure, at.event));
+    }
+    for (final flag in lost.keys) {
+      for (final id in lost[flag]!.difference(kept[flag]!)) { (notes[id] ??= fieldsNow(id)).remove(flag); }
+    }
+    return _StaffNotation(_Fields(identity.partId(staff), partBefore, partAfter), bars.where((b) => b.changed).toList(),
+      [for (final n in notes.entries) _Fields(n.key, fieldsNow(n.key), n.value)].where((n) => n.changed).toList());
+  }
+
   void undo() {
     if (_undo.isEmpty) return;
     identity.checkRevision();
@@ -991,9 +1115,16 @@ class ScoreDocument {
   }
 
   /// Ties that start or end in bar [m], one entry per tied pitch.
-  List<({String from, String to, int pitch})> _ties(int staff, int m) {
+  List<({String from, String to, int pitch})> _ties(int staff, int m) => [
+    for (final (a, b) in _tiePairs(staff, m, m)) (from: identity.noteId(staff, a.measure, a.event),
+      to: identity.noteId(staff, b.measure, b.event), pitch: (a.note['pitches'] as List)[a.pitch] as int),
+  ];
+
+  /// The tied pitches that start or end in bars [first] to [last].
+  List<(_TieNote, _TieNote)> _tiePairs(int staff, int first, int last) {
     final nodes = _tieNodes(staff, null);
-    final ties = <({String from, String to, int pitch})>[];
+    final ties = <(_TieNote, _TieNote)>[];
+    bool inside(_TieNote n) => n.measure >= first && n.measure <= last;
     int pitchOf(_TieNote n) => (n.note['pitches'] as List)[n.pitch] as int;
     for (final a in nodes) {
       if (a.note['tie_start'] != true) continue;
@@ -1001,8 +1132,7 @@ class ScoreDocument {
       final sameVoice = next.where((b) => _voice(b.note) == _voice(a.note)).toList();
       if (sameVoice.isNotEmpty) next = sameVoice;
       for (final b in next) {
-        if (a.measure != m && b.measure != m) continue;
-        ties.add((from: identity.noteId(staff, a.measure, a.event), to: identity.noteId(staff, b.measure, b.event), pitch: pitchOf(a)));
+        if (inside(a) || inside(b)) ties.add((a, b));
       }
     }
     return ties;
@@ -1422,6 +1552,114 @@ class _RepeatSettingsEdit implements _Edit {
     }
   }
   @override Map<String, dynamic> toJson() => {'kind': 'repeats', 'before': before, 'after': after};
+}
+
+/// The fields a change sets on one part, bar or note, before and after.
+class _Fields {
+  _Fields(this.id, this.before, this.after);
+  factory _Fields.fromJson(Object? value) {
+    final v = value as Map;
+    return _Fields(v['id'] as String, (v['before'] as Map).cast<String, dynamic>(), (v['after'] as Map).cast<String, dynamic>());
+  }
+  final String id;
+  /// Hold only the fields that are set.
+  final Map<String, dynamic> before, after;
+  bool get changed => !_same(before, after);
+  Map<String, dynamic> toJson() => {'id': id, 'before': before, 'after': after};
+
+  static Map<String, dynamic> of(Map target, List<String> keys) =>
+    {for (final key in keys) if (target.containsKey(key)) key: jsonDecode(jsonEncode(target[key]))};
+  static void write(Map target, List<String> keys, Map<String, dynamic> value) {
+    for (final key in keys) {
+      if (value.containsKey(key)) { target[key] = jsonDecode(jsonEncode(value[key])); } else { target.remove(key); }
+    }
+  }
+}
+
+/// What a new clef or key changes in one staff.
+class _StaffNotation {
+  _StaffNotation(this.part, this.bars, this.notes);
+  factory _StaffNotation.fromJson(Object? value) {
+    final v = value as Map;
+    final part = _Fields.fromJson(v['part']);
+    final bars = [for (final b in v['bars'] as List) _Fields.fromJson(b)];
+    final notes = [for (final n in v['notes'] as List) _Fields.fromJson(n)];
+    for (final f in [part, ...bars]) {
+      for (final side in [f.before, f.after]) {
+        if (side.entries.any((e) => e.value != null && (e.key == 'clef' ? e.value is! String : e.value is! int))) {
+          throw const FormatException('編集履歴の音部記号または調号が不正です。');
+        }
+      }
+    }
+    for (final n in notes) {
+      for (final side in [n.before, n.after]) {
+        ScoreDocument._checkEvent({'onset': 0, 'duration': 0, 'pitches': side['pitches'], 'spelling': side['spelling']});
+        if ((side['heads'] as List?)?.any((p) => p is! int) ?? false) throw const FormatException('編集履歴の音高が不正です。');
+      }
+      if ((n.before['pitches'] as List).length != (n.after['pitches'] as List).length ||
+          (n.before['heads'] as List?)?.length != (n.after['heads'] as List?)?.length) {
+        throw const FormatException('編集履歴の音高が不正です。');
+      }
+    }
+    return _StaffNotation(part, bars, notes);
+  }
+  static const partKeys = ['clef', 'octave_shift'], barKeys = ['clef', 'key_fifths', 'octave_shift'];
+  static const _noteKeys = ['pitches', 'spelling', 'tie_start', 'tie_stop'];
+  final _Fields part;
+  final List<_Fields> bars, notes;
+  bool get isEmpty => !part.changed && bars.isEmpty && notes.isEmpty;
+  Map<String, dynamic> toJson() => {'part': part.toJson(), 'bars': [for (final b in bars) b.toJson()],
+    'notes': [for (final n in notes) n.toJson()]};
+
+  /// The fields of a note, with the written pitches of its heads as `heads`.
+  static Map<String, dynamic> noteFields(Map note) => {..._Fields.of(note, _noteKeys),
+    if (ScoreDocument.headsInPitchOrder(note) != null) 'heads': [for (final h in note['place']['heads'] as List) h['pitch']]};
+  static void writeNote(Map note, Map<String, dynamic> value) {
+    _Fields.write(note, _noteKeys, value);
+    final heads = value['heads'] as List? ?? const [];
+    for (var i = 0; i < heads.length; i++) { note['place']['heads'][i]['pitch'] = heads[i]; }
+  }
+}
+
+/// New clefs or key signatures with the pitches they give the notes. Holds
+/// only the changed fields, because it can span the whole piece.
+class _NotationEdit implements _Edit {
+  _NotationEdit(this.staves);
+  factory _NotationEdit.fromJson(Map v) => _NotationEdit([for (final s in v['staves'] as List) _StaffNotation.fromJson(s)]);
+  final List<_StaffNotation> staves;
+
+  @override void apply(ScoreDocument d) => _swap(d, forward: true);
+  @override void revert(ScoreDocument d) => _swap(d, forward: false);
+
+  void _swap(ScoreDocument d, {required bool forward}) {
+    Never stale() => throw const FormatException('編集履歴が楽譜と一致しません。');
+    void check(Map current, _Fields f) { if (!_same(current, forward ? f.before : f.after)) stale(); }
+    Map<String, dynamic> value(_Fields f) => forward ? f.after : f.before;
+    // Every field is checked before the first one is written.
+    final writes = <void Function()>[];
+    for (final staff in staves) {
+      final s = Iterable<int>.generate(d.staves.length).where((i) => d.identity.partId(i) == staff.part.id).firstOrNull;
+      if (s == null) stale();
+      final part = d.staves[s] as Map;
+      check(_Fields.of(part, _StaffNotation.partKeys), staff.part);
+      writes.add(() => _Fields.write(part, _StaffNotation.partKeys, value(staff.part)));
+      for (final b in staff.bars) {
+        final bar = d.measure(s, d.identity.locateMeasure(staff.part.id, b.id).measure);
+        check(_Fields.of(bar, _StaffNotation.barKeys), b);
+        writes.add(() => _Fields.write(bar, _StaffNotation.barKeys, value(b)));
+      }
+      for (final n in staff.notes) {
+        final at = d.identity.whereIs(n.id);
+        if (at == null || at.staff != s) stale();
+        final note = d.event(s, at.measure, at.event);
+        check(_StaffNotation.noteFields(note), n);
+        writes.add(() => _StaffNotation.writeNote(note, value(n)));
+      }
+    }
+    for (final write in writes) { write(); }
+  }
+
+  @override Map<String, dynamic> toJson() => {'kind': 'notation', 'staves': [for (final s in staves) s.toJson()]};
 }
 
 bool _same(Object? a, Object? b) {

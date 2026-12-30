@@ -194,6 +194,26 @@ void main() {
       expect(show(out.staves[3]), retimed);
     });
 
+    test('voices that disagree in most bars do not move the piano', () {
+      List<OmrSymbol> bars(List<int> beats) => [for (final n in beats) ...quarters('G4', n)];
+      final hand = [...lostFirst(), ...lostFirst(), ...quarters('C3')], rests = [...silent(), ...silent(), ...silent()];
+      // Two bars of three agree on four beats.
+      final good = alignToAnchors([bars([4, 4, 4]), bars([4, 4, 3]), bars([4, 5, 5]), hand, rests], [3, 4], space);
+      expect(good.barsByStaff, {3: [0, 1]});
+      // One of three does.
+      final bad = alignToAnchors([bars([4, 4, 4]), bars([4, 5, 3]), bars([4, 3, 5]), hand, rests], [3, 4], space);
+      expect(bad.changedBars, isEmpty);
+      expect(identical(bad.staves[3], hand), isTrue);
+    });
+
+    test('under unreliable voices a hand is placed against the other one only', () {
+      final voices = [for (final n in [3, 5, 2]) [...quarters('G4', n), ...quarters('G4', n)]];
+      final right = [...lostFirst(), ...quarters('C5')], left = [...quarters('C3'), ...quarters('C3')];
+      final out = alignToAnchors([...voices, right, left], [3, 4], space);
+      expect(out.barsByStaff, {3: [0]});
+      expect(show(out.staves[3]), '$retimed note_4 note_4 note_4 note_4 barline');
+    });
+
     test('a dense 6/4 bar with triplets is solved', () {
       // Voices full of odd subdivisions: their union would be hundreds of grid steps.
       List<OmrSymbol> voice(String tuplet, int count) => [

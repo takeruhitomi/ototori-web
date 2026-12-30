@@ -9,6 +9,7 @@ import 'app_settings.dart';
 import 'export_sheet.dart';
 import 'bar_editor.dart';
 import 'bar_model.dart';
+import 'clef_key_sheet.dart';
 import 'direct_editor_dock.dart';
 import 'library.dart';
 import 'player_bar.dart';
@@ -399,6 +400,7 @@ class _PracticeTabState extends State<PracticeTab> {
             switch (v) {
               case 'split': _splitBar(s);
               case 'merge': _mergeBar(s);
+              case 'clef': showClefKeySheet(context, s, measure: m, initialStaff: _selection(score)?.staff);
               case 'dim': setState(() => _dimOriginal = !_dimOriginal);
               case 'piano': _togglePiano(s);
               case 'classic': openBarEditor(context, s, _editMeasure);
@@ -410,6 +412,7 @@ class _PracticeTabState extends State<PracticeTab> {
             const PopupMenuItem(value: 'split', child: ListTile(leading: Icon(Icons.call_split_rounded), title: Text('この小節を2つに分ける'))),
             PopupMenuItem(value: 'merge', enabled: m + 1 < count,
               child: const ListTile(leading: Icon(Icons.merge_rounded), title: Text('次の小節と1つにつなぐ'))),
+            const PopupMenuItem(value: 'clef', child: ListTile(leading: Icon(Icons.music_note_rounded), title: Text('音部記号・調号を直す'))),
             const PopupMenuDivider(),
             CheckedPopupMenuItem(value: 'dim', checked: _dimOriginal, child: const Text('原譜を薄く表示')),
             if (canAddPiano) CheckedPopupMenuItem(value: 'piano', checked: _editPiano, child: const Text('ピアノも編集対象にする')),
@@ -510,6 +513,7 @@ class _PracticeAppBar extends StatelessWidget implements PreferredSizeWidget {
               case 'repeats':
                 await showDialog<void>(context: context, builder: (context) => RepeatEditor(score: s.score!.data,
                   onSave: (enabled, regions) => s.applyRepeats(enabled, regions)));
+              case 'clef': await showClefKeySheet(context, s, measure: s.currentMeasure);
               case 'notes': settings.setShowRecognized(!settings.showRecognized);
               case 'source': await s.attachSource();
               case 'share':
@@ -524,6 +528,7 @@ class _PracticeAppBar extends StatelessWidget implements PreferredSizeWidget {
             PopupMenuItem(value: 'redo', enabled: s.score?.canRedo == true, child: const ListTile(leading: Icon(Icons.redo_rounded), title: Text('やり直す'))),
             const PopupMenuDivider(),
             CheckedPopupMenuItem(value: 'notes', checked: settings.showRecognized, child: const Text('認識した音符を重ねる')),
+            const PopupMenuItem(value: 'clef', child: ListTile(leading: Icon(Icons.music_note_rounded), title: Text('音部記号・調号を直す'))),
             const PopupMenuItem(value: 'repeats', child: ListTile(leading: Icon(Icons.repeat_on_rounded), title: Text('繰り返しを編集'))),
             const PopupMenuItem(value: 'source', child: ListTile(leading: Icon(Icons.picture_as_pdf_rounded), title: Text('原譜PDFを関連付ける'))),
             const PopupMenuItem(value: 'rename', child: ListTile(leading: Icon(Icons.drive_file_rename_outline_rounded), title: Text('名前を変更'))),

@@ -769,6 +769,19 @@ BeatFraction? _barLength(List<List<_ABar>> all, List<int> piano, List<int> other
       _agreed([for (var i = 0; i < all.length; i++) if (sum(i) != null) sum(i)!], 2);
 }
 
+/// Whether two of the [voices] agree on the length of at least half of a
+/// system's [n] bars. Garbled ones (handwriting, a wrong clef) would move
+/// piano bars that were read well.
+bool _voicesReliable(List<List<_ABar>> all, List<int> voices, int n) {
+  var agreed = 0;
+  for (var k = 0; k < n; k++) {
+    final sums = [for (final i in voices)
+      if (all[i].length == n && !all[i][k].loneRest && !all[i][k].multi) all[i][k].sum];
+    if (_agreed(sums, 2) != null) agreed++;
+  }
+  return agreed * 2 >= n;
+}
+
 /// Bar [k] of staff [p] placed against the other staves, or null to keep it.
 List<OmrSymbol>? _retimed(List<List<_ABar>> all, int p, int k, BeatFraction length, double space) {
   final bar = all[p][k];
@@ -803,18 +816,22 @@ AnchoredStaves alignToAnchors(List<List<OmrSymbol>> staves, List<int> piano, dou
   final out = [...staves];
   final changed = <int, List<int>>{};
   // A staff that cannot be split into bars neither anchors nor moves.
-  final all = <List<_ABar>>[];
+  final read = <List<_ABar>>[];
   for (final s in staves) {
     try {
-      all.add(_anchorBars(s));
+      read.add(_anchorBars(s));
     } on FormatException {
-      all.add(const []);
+      read.add(const []);
     } on ArgumentError {
-      all.add(const []);
+      read.add(const []);
     }
   }
+  final voices = [for (var i = 0; i < staves.length; i++) if (!piano.contains(i) && read[i].isNotEmpty) i];
   for (final p in piano) {
-    final n = all[p].length;
+    final n = read[p].length;
+    // Unreliable voices count as unreadable: only the other hand is an anchor.
+    final all = voices.length < 2 || _voicesReliable(read, voices, n) ? read
+        : [for (var i = 0; i < read.length; i++) piano.contains(i) ? read[i] : const <_ABar>[]];
     final others = [for (var i = 0; i < staves.length; i++) if (!piano.contains(i) && all[i].length == n) i];
     final lengths = [for (var k = 0; k < n; k++) _barLength(all, piano, others, k, n)];
     final common = _agreed([for (final l in lengths) if (l != null) l], 1);
