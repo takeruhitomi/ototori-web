@@ -9,6 +9,7 @@ import 'bar_model.dart';
 import 'direct_editor_overlay.dart';
 import 'practice_session.dart';
 import 'theme.dart';
+import 'touch_guard.dart';
 
 /// Normalized bar rectangle on a page (0..1 in both axes).
 class BarBox {
@@ -156,6 +157,8 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
   static const _channel = MethodChannel('jp.choiromr.mobile/pdf');
   static const _gap = 12.0;
   final _transform = TransformationController();
+  /// Taps, long presses and drags wait until a pinch is well over.
+  final _touch = TouchGuard();
   late final AnimationController _scroll = AnimationController(vsync: this, duration: const Duration(milliseconds: 420));
   Animation<Matrix4>? _scrollAnimation;
   final _images = <int, Uint8List>{};
@@ -245,6 +248,7 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
   void dispose() {
     session.removeListener(_sessionChanged);
     _transform.dispose();
+    _touch.dispose();
     _scroll.dispose();
     super.dispose();
   }
@@ -503,6 +507,7 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
   }
 
   void _onLongPress(int page, Offset local, Size size) {
+    if (_touch.multiTouch) return;
     if (widget.editMode) return _onEditLongPress(page, local, size);
     final hit = _hit(page, local, size);
     if (hit == null || widget.onEditBar == null) return;
@@ -511,6 +516,7 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
   }
 
   void _onTap(int page, Offset local, Size size) {
+    if (_touch.multiTouch) return;
     if (widget.editMode) return _onEditTap(page, local, size);
     final hit = _hit(page, local, size);
     if (hit == null) {
@@ -578,13 +584,14 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
                   marks: widget.showNotes && !editing ? _marksFor(p) : const [], fraction: session.barFraction,
                   showPlayhead: session.prepared, loopBars: loopBars, editing: editing, opacity: opacity,
                   overlay: scene == null || scene.view.page != p ? null : DirectEditOverlay(score: session.score!, scene: scene,
-                    selection: widget.editSelection, transform: _transform, dim: widget.dimOriginalInEdit,
+                    selection: widget.editSelection, transform: _transform, touch: _touch, dim: widget.dimOriginalInEdit,
                     overlayOpacity: opacity,
                     playhead: session.prepared && current == widget.editMeasure ? session.barFraction : null,
                     onSelectNote: widget.onSelectNote, onDropPitch: widget.onDropPitch, onDropDuration: widget.onDropDuration,
                     onPreviewPitch: widget.onPreviewPitch,
                     onDraggingChanged: (dragging) { if (mounted) setState(() => _dragging = dragging); }),
                   onRetry: () => setState(() { _errors.remove(p); _ensureLoaded(); }),
+                  touch: _touch,
                   onTap: (local, s) => _onTap(p, local, s),
                   onLongPress: (local, s) => _onLongPress(p, local, s),
                   canLongPress: (local, s) => _canLongPress(p, local, s)),
@@ -633,18 +640,21 @@ class _PopoverPlacement extends SingleChildLayoutDelegate {
 }
 
 /// A long press that leaves alone the points [allowed] turns down.
-class _SelectiveLongPress extends LongPressGestureRecognizer {
+class _SelectiveLongPress extends LongPressGestureRecognizer with SingleFinger {
+  _SelectiveLongPress(this.touch) { touch.addListener(yieldToPinch); }
+  @override
+  final TouchGuard touch;
   bool Function(Offset local)? allowed;
 
   @override
-  bool isPointerAllowed(PointerDownEvent event) =>
+  bool isPointerAllowed(PointerEvent event) =>
     (allowed?.call(event.localPosition) ?? true) && super.isPointerAllowed(event);
 }
 
 class _Page extends StatelessWidget {
   const _Page({required this.image, required this.error, required this.cacheWidth, required this.boxes, required this.marks,
     required this.current, required this.fraction, required this.showPlayhead, required this.loopBars,
-    required this.onRetry, required this.onTap, required this.onLongPress, required this.canLongPress,
+    required this.onRetry, required this.touch, required this.onTap, required this.onLongPress, required this.canLongPress,
     this.editing = false, this.opacity = 1.0, this.overlay});
   final Uint8List? image;
   final String? error;
@@ -656,6 +666,7 @@ class _Page extends StatelessWidget {
   final bool showPlayhead;
   final Set<int> loopBars;
   final VoidCallback onRetry;
+  final TouchGuard touch;
   final void Function(Offset local, Size size) onTap;
   final void Function(Offset local, Size size) onLongPress;
   final bool Function(Offset local, Size size) canLongPress;
@@ -673,7 +684,7 @@ class _Page extends StatelessWidget {
       gestures: {
         TapGestureRecognizer: GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(TapGestureRecognizer.new,
           (r) => r.onTapUp = (d) => onTap(d.localPosition, box.biggest)),
-        _SelectiveLongPress: GestureRecognizerFactoryWithHandlers<_SelectiveLongPress>(_SelectiveLongPress.new,
+        _SelectiveLongPress: GestureRecognizerFactoryWithHandlers<_SelectiveLongPress>(() => _SelectiveLongPress(touch),
           (r) => r
             ..allowed = ((local) => canLongPress(local, box.biggest))
             ..onLongPressStart = (d) => onLongPress(d.localPosition, box.biggest)),

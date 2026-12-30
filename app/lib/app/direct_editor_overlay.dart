@@ -12,6 +12,7 @@ import '../score.dart';
 import '../staff_math.dart';
 import 'bar_model.dart';
 import 'theme.dart';
+import 'touch_guard.dart';
 import 'widgets.dart';
 
 /// Lengths the duration handle snaps to, in quarter beats: 16th to whole.
@@ -25,6 +26,11 @@ const _handleDrop = 22.0;
 
 /// The touch area of each note head and rest, in logical pixels.
 const _noteTarget = 42.0;
+
+/// A staff step is only a few pixels: a drag starts well before the usual 18,
+/// and before the page under it would pan. Any less and the first finger of a
+/// pinch would start one before the second lands.
+const _dragSlop = DeviceGestureSettings(touchSlop: 8);
 
 /// Squares of [side] around [centers]; where two overlap, the gap between the
 /// centers is split half and half along the axis they are further apart on.
@@ -259,19 +265,20 @@ class EditScene {
 //// The drag areas of the notes and the painter, over one page.
 class DirectEditOverlay extends StatefulWidget {
   const DirectEditOverlay({super.key, required this.score, required this.scene, required this.selection,
-    required this.transform, required this.dim, this.overlayOpacity = 1.0, this.playhead, this.onSelectNote, this.onDropPitch,
+    required this.transform, required this.touch, required this.dim, this.overlayOpacity = 1.0, this.playhead, this.onSelectNote, this.onDropPitch,
     this.onDropDuration, this.onPreviewPitch, this.onDraggingChanged});
   final ScoreDocument score;
   final EditScene scene;
   final Selection? selection;
   /// The viewer's zoom: handles keep their size on screen.
   final TransformationController transform;
+  final TouchGuard touch;
   final bool dim;
   /// Strength of everything drawn over the original; 0 shows it untouched.
   final double overlayOpacity;
   /// 0..1 through the bar while it plays.
   final double? playhead;
-  /// A drag started on a note that was not the chosen one.
+  /// A note that was not the chosen one was dragged and let go.
   final void Function(int staff, int event, int pitch)? onSelectNote;
   final void Function(Selection sel, int step)? onDropPitch;
   final void Function(Selection sel, BeatFraction duration)? onDropDuration;
@@ -296,10 +303,15 @@ class _DirectEditOverlayState extends State<DirectEditOverlay> {
   var _previewed = DateTime.fromMillisecondsSinceEpoch(0);
 
   @override
+  void initState() {
+    super.initState();
+    widget.touch.addListener(_touchChanged);
+  }
+
+  @override
   void didUpdateWidget(covariant DirectEditOverlay old) {
     super.didUpdateWidget(old);
-    // Choosing the note a drag starts on must not end that drag.
-    if (!identical(old.scene, widget.scene) || (old.selection != widget.selection && widget.selection != _drag)) {
+    if (!identical(old.scene, widget.scene) || old.selection != widget.selection) {
       if (_drag != null) {
         final changed = widget.onDraggingChanged;
         WidgetsBinding.instance.addPostFrameCallback((_) => changed?.call(false));
@@ -310,26 +322,21 @@ class _DirectEditOverlayState extends State<DirectEditOverlay> {
 
   @override
   void dispose() {
-    _clear();
+    widget.touch.removeListener(_touchChanged);
     super.dispose();
   }
 
-  void _clear() {
-    if (_drag != null) GestureBinding.instance.pointerRouter.removeGlobalRoute(_otherPointer);
-    _drag = null; _step = null; _duration = null;
-  }
+  void _clear() { _drag = null; _step = null; _duration = null; }
 
   /// A second finger means a pinch, not an edit.
-  void _otherPointer(PointerEvent event) {
-    if (event is! PointerDownEvent || !mounted) return;
-    setState(() { _cancelled = true; _step = null; _duration = null; });
-  }
+  void _touchChanged() => setState(() {
+    if (widget.touch.multiTouch) { _cancelled = true; _step = null; _duration = null; }
+  });
 
   void _begin(Selection sel, double ky) {
     _cancelled = false; _moved = false;
     _visibleTop = _topOfView(ky);
     _drag = sel;
-    GestureBinding.instance.pointerRouter.addGlobalRoute(_otherPointer);
     widget.onDraggingChanged?.call(true);
   }
 
@@ -351,25 +358,29 @@ class _DirectEditOverlayState extends State<DirectEditOverlay> {
   /// One note head or rest, dragged up or down.
   Widget _target(Selection sel, SceneStaff st, int? sounding, Offset at, Rect rect, double ky) => Positioned.fromRect(
     key: ValueKey('note-${sel.staff}-${sel.event}-${sel.pitch}'), rect: rect,
-    child: Semantics(label: '音の高さを上下に動かす', child: GestureDetector(
+    child: Semantics(label: '音の高さを上下に動かす', child: RawGestureDetector(
       behavior: HitTestBehavior.opaque,
+      gestures: {SingleFingerVerticalDrag: GestureRecognizerFactoryWithHandlers<SingleFingerVerticalDrag>(
+        () => SingleFingerVerticalDrag(widget.touch), (r) => r
+      ..gestureSettings = _dragSlop
       // The head follows the finger from where it touched down.
-      dragStartBehavior: DragStartBehavior.down,
-      onVerticalDragStart: (_) {
+      ..dragStartBehavior = DragStartBehavior.down
+      ..onStart = (_) {
         if (_drag != null) return;
         setState(() {
           _begin(sel, ky);
           _dragX = at.dx; _dragY = at.dy; _step = st.lines.stepAt(at.dy, at.dx, st.bar.bottomStep);
         });
-        if (widget.selection != sel) {
-          HapticFeedback.selectionClick();
-          widget.onSelectNote?.call(sel.staff, sel.event, sel.pitch);
-        }
-      },
-      onVerticalDragUpdate: (d) {
+      }
+      ..onUpdate = (d) {
         if (_drag != sel || _cancelled) return;
         _dragY += d.delta.dy / ky;
-        final step = st.lines.stepAt(_dragY, _dragX, st.bar.bottomStep).clamp(st.bar.bottomStep - 12, st.bar.bottomStep + 20);
+        var step = st.lines.stepAt(_dragY, _dragX, st.bar.bottomStep).clamp(st.bar.bottomStep - 12, st.bar.bottomStep + 20);
+        // Small steps are shorter than the way a drag takes to begin: the next one stays in reach.
+        if ((_dragY - at.dy).abs() * ky * widget.transform.value.getMaxScaleOnAxis() < 1.25 * _dragSlop.touchSlop!) {
+          final from = st.lines.stepAt(at.dy, at.dx, st.bar.bottomStep);
+          step = step.clamp(from - 1, from + 1);
+        }
         if (step == _step) return;
         _moved = true;
         HapticFeedback.selectionClick();
@@ -379,20 +390,22 @@ class _DirectEditOverlayState extends State<DirectEditOverlay> {
           _preview(st, st.bar.sounding(pitchAtStep(step, st.bar.fifths)));
         }
         setState(() => _step = step);
-      },
-      onVerticalDragEnd: (_) {
+      }
+      ..onEnd = (_) {
         if (_drag != sel) return;
         final step = _step, moved = _moved, cancelled = _cancelled;
         _finish();
         if (cancelled || step == null) return;
+        // Only now: until the finger is up the drag may still turn into a pinch.
+        if (widget.selection != sel) widget.onSelectNote?.call(sel.staff, sel.event, sel.pitch);
         if (moved) {
           widget.onDropPitch?.call(sel, step);
         } else if (sounding != null) {
           // A tap with a little jitter: just hear the note.
           _preview(st, sounding);
         }
-      },
-      onVerticalDragCancel: () { if (_drag == sel) _finish(); },
+      }
+      ..onCancel = () { if (_drag == sel) _finish(); })},
     )));
 
   @override
@@ -434,19 +447,22 @@ class _DirectEditOverlayState extends State<DirectEditOverlay> {
         final hy = cy + _handleDrop / zoom;
         handles.add(Positioned(key: const ValueKey('duration-area'), left: hx - size / 2, top: hy - size / 2,
           width: size, height: size,
-          child: Semantics(label: '音の長さを左右に動かす', child: GestureDetector(
+          child: Semantics(label: '音の長さを左右に動かす', child: RawGestureDetector(
             key: const ValueKey('duration-handle'),
             // A vertical drag here still reaches the note underneath.
             behavior: HitTestBehavior.translucent,
-            dragStartBehavior: DragStartBehavior.down,
-            onHorizontalDragStart: (_) {
+            gestures: {SingleFingerHorizontalDrag: GestureRecognizerFactoryWithHandlers<SingleFingerHorizontalDrag>(
+              () => SingleFingerHorizontalDrag(widget.touch), (r) => r
+            ..gestureSettings = _dragSlop
+            ..dragStartBehavior = DragStartBehavior.down
+            ..onStart = (_) {
               if (_drag != null) return;
               setState(() {
                 _begin(sel, ky);
                 _endX = scene.axis.xAt(end); _duration = event.duration;
               });
-            },
-            onHorizontalDragUpdate: (d) {
+            }
+            ..onUpdate = (d) {
               if (_drag != sel || _cancelled) return;
               _endX += d.delta.dx / kx;
               var best = event.duration;
@@ -459,27 +475,24 @@ class _DirectEditOverlayState extends State<DirectEditOverlay> {
               if (best == _duration) return;
               HapticFeedback.selectionClick();
               setState(() => _duration = best);
-            },
-            onHorizontalDragEnd: (_) {
+            }
+            ..onEnd = (_) {
               if (_drag != sel) return;
               final duration = _duration, cancelled = _cancelled;
               _finish();
               if (duration != null && duration != event.duration && !cancelled) widget.onDropDuration?.call(sel, duration);
-            },
-            onHorizontalDragCancel: () { if (_drag == sel) _finish(); },
+            }
+            ..onCancel = () { if (_drag == sel) _finish(); })},
           ))));
       }
-      final media = MediaQuery.of(context);
       return Stack(fit: StackFit.expand, clipBehavior: Clip.none, children: [
-        IgnorePointer(child: CustomPaint(painter: DirectEditPainter(scene: scene, selection: sel, colors: colors,
+        IgnorePointer(child: CustomPaint(painter: DirectEditPainter(scene: scene,
+          selection: _cancelled ? sel : _drag ?? sel, colors: colors,
           tint: _onPaper(c.tint), attention: _onPaper(c.attention), playColor: c.playhead, dim: widget.dim,
           overlayOpacity: widget.overlayOpacity,
           // Page pixels per logical screen pixel.
           px: 1 / (kx * zoom), ghostStep: _step, stretch: _duration, visibleTop: _visibleTop, playhead: widget.playhead))),
-        // A staff step is only a few pixels: a drag starts long before the
-        // usual 18, and before the page under it would pan.
-        Positioned.fill(child: MediaQuery(
-          data: media.copyWith(gestureSettings: const DeviceGestureSettings(touchSlop: 4)),
+        Positioned.fill(child: IgnorePointer(ignoring: widget.touch.multiTouch,
           child: Listener(behavior: HitTestBehavior.translucent, onPointerCancel: (_) => _cancelled = true,
             child: Stack(clipBehavior: Clip.none, children: handles)))),
       ]);

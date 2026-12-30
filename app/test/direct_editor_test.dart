@@ -157,9 +157,11 @@ void main() {
     await settle(tester);
   }
 
-  /// Drags from the middle of [finder] by the distance between two page points.
+  /// Drags from the middle of [finder] by the distance between two page points,
+  /// but at least as far as a drag takes to begin (one small staff step is less).
   Future<void> drag(WidgetTester tester, Finder finder, Offset from, Offset to) async {
-    final delta = at(tester, to.dx, to.dy) - at(tester, from.dx, from.dy);
+    var delta = at(tester, to.dx, to.dy) - at(tester, from.dx, from.dy);
+    if (delta.distance < 9) delta = delta * (9 / delta.distance);
     await tester.timedDragFrom(tester.getCenter(finder), delta, const Duration(milliseconds: 300));
     await settle(tester);
   }
@@ -333,6 +335,159 @@ void main() {
     await settle(tester);
     expect(shape(h).first, moved);
     expect(popover(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  double zoom(WidgetTester tester) => tester.widget<InteractiveViewer>(find.byType(InteractiveViewer))
+    .transformationController!.value.getMaxScaleOnAxis();
+
+  /// Two fingers land [gap] apart at [a] and [b], move by [da] and [db] in small steps
+  /// and lift one after the other. [check] runs after every frame.
+  Future<void> pinch(WidgetTester tester, Offset a, Offset b, Offset da, Offset db,
+      {Duration gap = const Duration(milliseconds: 40), Duration hold = Duration.zero, VoidCallback? check}) async {
+    const steps = 12;
+    final first = await tester.startGesture(a, pointer: 21);
+    await tester.pump(gap);
+    final second = await tester.startGesture(b, pointer: 22);
+    await tester.pump(const Duration(milliseconds: 16));
+    if (hold > Duration.zero) await tester.pump(hold);
+    check?.call();
+    for (var i = 0; i < steps; i++) {
+      await first.moveBy(da / steps.toDouble());
+      await second.moveBy(db / steps.toDouble());
+      await tester.pump(const Duration(milliseconds: 16));
+      check?.call();
+    }
+    await first.up();
+    await tester.pump(const Duration(milliseconds: 80));
+    check?.call();
+    // The finger left behind drifts before it lifts too.
+    await second.moveBy(const Offset(0, 12));
+    await tester.pump(const Duration(milliseconds: 40));
+    await second.up();
+    await tester.pump(const Duration(milliseconds: 50));
+    check?.call();
+    await tester.pump(const Duration(milliseconds: 200));
+    await settle(tester);
+    check?.call();
+  }
+
+  testWidgets('a pinch from the background onto a note zooms and edits nothing', (tester) async {
+    final h = await open(tester);
+    await edit(tester);
+    final before = [shape(h), shape(h, 0, 1)], scale = zoom(tester);
+    calls.clear();
+    // Straight up and down: the second finger moves just as a pitch drag would.
+    await pinch(tester, at(tester, 350, 190), at(tester, 350, 135), const Offset(0, 60), const Offset(0, -60),
+      check: () => expect(popover(), findsNothing));
+    expect([shape(h), shape(h, 0, 1)], before);
+    expect(h.session.score!.canUndo, false);
+    expect(played(), isEmpty);
+    expect(zoom(tester), greaterThan(scale * 1.1));
+
+    // Pinching in, with the second finger on a rest.
+    final wide = zoom(tester);
+    await pinch(tester, at(tester, 450, 165), at(tester, 450, 120), const Offset(0, -30), const Offset(0, 30),
+      check: () => expect(popover(), findsNothing));
+    expect([shape(h), shape(h, 0, 1)], before);
+    expect(zoom(tester), lessThan(wide * 0.95));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a pinch that starts on a note zooms without choosing or moving it', (tester) async {
+    final h = await open(tester);
+    await edit(tester);
+    final before = [shape(h), shape(h, 0, 1)];
+    // Apart with the second finger on paper, then together with it on another
+    // note, held long enough for a long press first.
+    for (final (other, hold, out) in [(const Offset(350, 190), Duration.zero, 50.0), (const Offset(260, 245), const Duration(seconds: 1), -35.0)]) {
+      final scale = zoom(tester);
+      calls.clear();
+      await pinch(tester, tester.getCenter(noteArea(0, 1)), at(tester, other.dx, other.dy),
+        Offset(0, -out), Offset(0, out), hold: hold, check: () => expect(popover(), findsNothing));
+      expect([shape(h), shape(h, 0, 1)], before);
+      expect(h.session.score!.canUndo, false);
+      expect(played(), isEmpty);
+      expect(zoom(tester), out > 0 ? greaterThan(scale * 1.1) : lessThan(scale * 0.9));
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a pinch keeps the note chosen before it', (tester) async {
+    final h = await open(tester);
+    await edit(tester);
+    await tapAt(tester, 260, 140);
+    expect(find.text('E4・1拍目・4分音符'), findsOneWidget);
+    final before = shape(h), scale = zoom(tester);
+    await pinch(tester, tester.getCenter(noteArea(0, 1)), tester.getCenter(noteArea(1, 0)), const Offset(0, -40), const Offset(0, 40),
+      check: () => expect(find.text('E4・1拍目・4分音符'), findsOneWidget));
+    expect(shape(h), before);
+    expect(zoom(tester), greaterThan(scale));
+
+    // Even when the first finger had already begun to drag another note.
+    final finger = await tester.startGesture(tester.getCenter(noteArea(0, 1)));
+    await finger.moveBy(const Offset(0, -10));
+    await finger.moveBy(const Offset(0, -20));
+    await tester.pump();
+    final other = await tester.startGesture(at(tester, 350, 190), pointer: 9);
+    await finger.moveBy(const Offset(0, -20));
+    await finger.up();
+    await other.up();
+    await tester.pump(const Duration(milliseconds: 200));
+    await settle(tester);
+    expect(shape(h), before);
+    expect(find.text('E4・1拍目・4分音符'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('two fingers on the duration handle and beside it zoom', (tester) async {
+    final h = await open(tester);
+    await edit(tester);
+    await tapAt(tester, 260, 140);
+    final before = shape(h), scale = zoom(tester);
+    final handle = tester.getCenter(find.byKey(const ValueKey('duration-handle')));
+    await pinch(tester, handle, handle + const Offset(-60, 60), const Offset(50, 0), const Offset(-50, 0));
+    expect(shape(h), before);
+    expect(zoom(tester), greaterThan(scale));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('two fingers held on empty staff add no note, and a single one works again after', (tester) async {
+    final h = await open(tester);
+    await edit(tester);
+    final before = [shape(h), shape(h, 0, 1)], scale = zoom(tester);
+    await pinch(tester, at(tester, 520, 130), at(tester, 520, 215), const Offset(0, -40), const Offset(0, 40),
+      hold: const Duration(seconds: 1), check: () => expect(popover(), findsNothing));
+    expect([shape(h), shape(h, 0, 1)], before);
+    expect(zoom(tester), greaterThan(scale));
+
+    // Two fingers put down and lifted in place are no tap either.
+    final a = await tester.startGesture(at(tester, 260, 140), pointer: 31);
+    final b = await tester.startGesture(at(tester, 350, 135), pointer: 32);
+    await a.up();
+    await tester.pump(const Duration(milliseconds: 100));
+    await b.up();
+    await tester.pump(const Duration(milliseconds: 200));
+    await settle(tester);
+    expect(popover(), findsNothing);
+
+    await tapAt(tester, 350, 135);
+    expect(find.text('F4'), findsOneWidget);
+    await drag(tester, noteArea(0, 1), const Offset(350, 135), const Offset(350, 130));
+    expect(h.session.score!.events(0, 0)[1]['pitches'], [67]);
+    await longPressPage(tester, 450, 130);
+    expect(shape(h), ['0+1:64', '1+1:67', '2+1:67', '3+1:']);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a two-finger hold while reading does not open the editor', (tester) async {
+    await open(tester);
+    final center = tester.getCenter(find.byType(ScoreSheet));
+    final top = tester.getRect(find.byType(ScoreSheet)).topLeft + const Offset(80, 40);
+    final scale = zoom(tester);
+    await pinch(tester, top, center, const Offset(-20, -10), const Offset(60, 80), hold: const Duration(seconds: 1));
+    expect(find.byType(DirectEditorDock), findsNothing);
+    expect(zoom(tester), greaterThan(scale));
     expect(tester.takeException(), isNull);
   });
 
