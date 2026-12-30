@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:choir_mobile/app/app_settings.dart';
 import 'package:choir_mobile/app/settings_tab.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -66,7 +69,7 @@ void main() {
   testWidgets('the web settings show the browser copy, model cache and stored data', (tester) async {
     FakeBrowser().install(tester);
     await pumpSettings(tester, Harness(), web: true);
-    expect(find.text('0.3.3'), findsOneWidget);
+    expect(find.text('0.3.4'), findsOneWidget);
     expect(find.text('ブラウザ版（PC / スマホ）'), findsOneWidget);
     expect(find.text('Android 13以上'), findsNothing);
     expect(find.textContaining('楽譜がサーバーへ送られることはありません'), findsOneWidget);
@@ -144,6 +147,41 @@ void main() {
     await show(false);
     await show(true);
     expect(browser.calls.where((m) => m == 'storageSummary'), hasLength(2));
+  });
+
+  testWidgets('the overlay strength is loaded, clamped and saved', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    String? stored;
+    final saved = <Map>[];
+    messenger.setMockMethodCallHandler(score, (call) async {
+      if (call.method == 'loadAppSettings') return stored;
+      if (call.method == 'saveAppSettings') saved.add(jsonDecode((call.arguments as Map)['text'] as String) as Map);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(score, null));
+
+    for (final (text, value) in [('{}', 1.0), ('{"overlayOpacity":"x"}', 1.0), ('{"overlayOpacity":0.3}', 0.3),
+      ('{"overlayOpacity":7}', 1.0), ('{"overlayOpacity":-1}', 0.0)]) {
+      stored = text;
+      final settings = AppSettings();
+      await settings.load();
+      expect(settings.overlayOpacity, value, reason: text);
+    }
+
+    final h = Harness();
+    await pumpSettings(tester, h, web: false);
+    final slider = find.byKey(const ValueKey('settings-overlay-opacity'));
+    await tester.drag(slider, const Offset(-600, 0));
+    await tester.pumpAndSettle();
+    expect(h.settings.overlayOpacity, 0);
+    expect(find.text('0%'), findsOneWidget);
+    // Saved once, when the finger lifts.
+    expect(saved.map((s) => s['overlayOpacity']), [0]);
+    h.settings.setOverlayOpacity(5);
+    expect(h.settings.overlayOpacity, 1);
+    h.settings.setShowRecognized(false);
+    await tester.pumpAndSettle();
+    expect(slider, findsNothing);
   });
 
   testWidgets('the Android settings keep their copy and make no browser calls', (tester) async {

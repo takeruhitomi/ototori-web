@@ -6,7 +6,7 @@ import 'scope.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
-const appVersion = '0.3.3';
+const appVersion = '0.3.4';
 
 const _omrChannel = MethodChannel('jp.choiromr.mobile/omr');
 const _scoreChannel = MethodChannel('jp.choiromr.mobile/score');
@@ -143,6 +143,16 @@ class _SettingsTabState extends State<SettingsTab> {
         GroupedSection(header: 'カラー', footer: '譜面の紙は白のまま、今の小節の色と再生位置の線の色が変わります。', children: [
           for (final p in OtotoriPalette.all) _PaletteRow(palette: p, selected: settings.palette.id == p.id,
             onTap: () => settings.setPalette(p)),
+        ]),
+        if (settings.showRecognized) GroupedSection(header: '譜面', footer: '原譜に重ねる音符と五線の濃さです。', children: [
+          Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 0), child: Row(children: [
+            const Expanded(child: Text('オーバーレイの濃さ')),
+            Text('${(settings.overlayOpacity * 100).round()}%', style: text.labelMedium),
+          ])),
+          Slider(key: const ValueKey('settings-overlay-opacity'), value: settings.overlayOpacity,
+            semanticFormatterCallback: (v) => '${(v * 100).round()}%',
+            onChanged: (v) => settings.setOverlayOpacity(v, save: false),
+            onChangeEnd: (v) => settings.setOverlayOpacity(v)),
         ]),
       ]))),
       SliverToBoxAdapter(child: ListenableBuilder(listenable: conv, builder: (context, _) => GroupedSection(

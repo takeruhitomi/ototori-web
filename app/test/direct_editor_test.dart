@@ -625,4 +625,55 @@ void main() {
     await press(tester, find.text('キャンセル'));
     expect(tester.takeException(), isNull);
   });
+
+  double drawnOpacity(WidgetTester tester) =>
+    (tester.widget<CustomPaint>(overlay()).painter! as DirectEditPainter).overlayOpacity;
+
+  testWidgets('the opacity button opens a slider that fades what is drawn', (tester) async {
+    final h = await open(tester, size: const Size(360, 740));
+    await edit(tester);
+    expect(tester.takeException(), isNull);
+    expect(drawnOpacity(tester), 1);
+    final button = find.byKey(const ValueKey('overlay-opacity'));
+    final pill = find.byKey(const ValueKey('overlay-opacity-pill'));
+    expect(pill, findsNothing);
+    await press(tester, button);
+    expect(pill, findsOneWidget);
+    calls.clear();
+    await tester.drag(find.byType(Slider), const Offset(-600, 0));
+    await settle(tester);
+    expect(h.settings.overlayOpacity, 0);
+    expect(tester.widget<ScoreSheet>(find.byType(ScoreSheet)).overlayOpacity, 0);
+    expect(drawnOpacity(tester), 0);
+    expect(calls.where((c) => c.method == 'saveAppSettings'), hasLength(1));
+    await press(tester, find.byTooltip('閉じる'));
+    expect(pill, findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('holding the opacity button shows the original alone until let go', (tester) async {
+    final h = await open(tester);
+    h.settings.setOverlayOpacity(0.6);
+    await edit(tester);
+    await tapAt(tester, 260, 140);
+    expect(popover(), findsOneWidget);
+    expect(drawnOpacity(tester), 0.6);
+    final button = find.byKey(const ValueKey('overlay-opacity'));
+    for (final cancel in [false, true]) {
+      final gesture = await tester.startGesture(tester.getCenter(button));
+      await tester.pump(const Duration(milliseconds: 600));
+      await settle(tester);
+      expect(drawnOpacity(tester), 0);
+      expect(popover(), findsNothing);
+      expect(find.text('原譜を表示中'), findsOneWidget);
+      cancel ? await gesture.cancel() : await gesture.up();
+      await settle(tester);
+      expect(drawnOpacity(tester), 0.6);
+      expect(popover(), findsOneWidget);
+      expect(find.text('原譜を表示中'), findsNothing);
+      // Letting go after a hold is not a tap.
+      expect(find.byKey(const ValueKey('overlay-opacity-pill')), findsNothing);
+    }
+    expect(tester.takeException(), isNull);
+  });
 }

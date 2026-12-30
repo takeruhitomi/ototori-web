@@ -259,7 +259,7 @@ class EditScene {
 //// The drag areas of the notes and the painter, over one page.
 class DirectEditOverlay extends StatefulWidget {
   const DirectEditOverlay({super.key, required this.score, required this.scene, required this.selection,
-    required this.transform, required this.dim, this.playhead, this.onSelectNote, this.onDropPitch,
+    required this.transform, required this.dim, this.overlayOpacity = 1.0, this.playhead, this.onSelectNote, this.onDropPitch,
     this.onDropDuration, this.onPreviewPitch, this.onDraggingChanged});
   final ScoreDocument score;
   final EditScene scene;
@@ -267,6 +267,8 @@ class DirectEditOverlay extends StatefulWidget {
   /// The viewer's zoom: handles keep their size on screen.
   final TransformationController transform;
   final bool dim;
+  /// Strength of everything drawn over the original; 0 shows it untouched.
+  final double overlayOpacity;
   /// 0..1 through the bar while it plays.
   final double? playhead;
   /// A drag started on a note that was not the chosen one.
@@ -471,6 +473,7 @@ class _DirectEditOverlayState extends State<DirectEditOverlay> {
       return Stack(fit: StackFit.expand, clipBehavior: Clip.none, children: [
         IgnorePointer(child: CustomPaint(painter: DirectEditPainter(scene: scene, selection: sel, colors: colors,
           tint: _onPaper(c.tint), attention: _onPaper(c.attention), playColor: c.playhead, dim: widget.dim,
+          overlayOpacity: widget.overlayOpacity,
           // Page pixels per logical screen pixel.
           px: 1 / (kx * zoom), ghostStep: _step, stretch: _duration, visibleTop: _visibleTop, playhead: widget.playhead))),
         // A staff step is only a few pixels: a drag starts long before the
@@ -492,13 +495,14 @@ Color _onPaper(Color color) {
 class DirectEditPainter extends CustomPainter {
   DirectEditPainter({required this.scene, required this.selection, required this.colors, required this.tint,
     required this.attention, required this.playColor, required this.dim, required this.px,
-    this.ghostStep, this.stretch, this.visibleTop = 0, this.playhead});
+    this.overlayOpacity = 1.0, this.ghostStep, this.stretch, this.visibleTop = 0, this.playhead});
   final EditScene scene;
   final Selection? selection;
   final List<Color> colors;
   final Color tint, attention, playColor;
   final bool dim;
   final double px;
+  final double overlayOpacity;
   /// The staff step under a finger dragging the chosen note.
   final int? ghostStep;
   /// The length under a finger dragging the duration handle.
@@ -515,22 +519,29 @@ class DirectEditPainter extends CustomPainter {
     canvas.save();
     canvas.scale(size.width / view.pageWidth, size.height / view.pageHeight);
     final bar = Rect.fromLTRB(scene.x0 - 2 * px, scene.top, scene.x1 + 2 * px, scene.bottom);
-    canvas.drawPath(Path()..fillType = PathFillType.evenOdd
-      ..addRect(Rect.fromLTWH(0, 0, view.pageWidth, view.pageHeight))..addRect(bar),
-      Paint()..color = const Color(0x380B1030));
-    canvas.drawRect(bar, Paint()..color = Colors.white.withValues(alpha: dim ? 0.42 : 0.10));
-    for (final st in scene.staves) { _staff(canvas, st); }
+    final op = overlayOpacity.clamp(0.0, 1.0);
+    final page = Rect.fromLTWH(0, 0, view.pageWidth, view.pageHeight);
+    canvas.drawPath(Path()..fillType = PathFillType.evenOdd..addRect(page)..addRect(bar),
+      Paint()..color = const Color(0xFF0B1030).withValues(alpha: 0.22 * op));
+    canvas.drawRect(bar, Paint()..color = Colors.white.withValues(alpha: (dim ? 0.42 : 0.10) * op));
     final selected = scene.eventOf(selection);
     final anchor = scene.anchorOf(selection);
-    if (selected != null && anchor != null && !selected.grace) _span(canvas, selected, anchor);
-    for (final st in scene.staves) {
-      _notes(canvas, st);
-      _ties(canvas, st);
+    if (op > 0.001) {
+      // One layer, so that overlapping heads and lines fade evenly.
+      final layered = op < 0.999;
+      if (layered) canvas.saveLayer(page.inflate(100 * px), Paint()..color = Color.fromRGBO(255, 255, 255, op));
+      for (final st in scene.staves) { _staff(canvas, st); }
+      if (selected != null && anchor != null && !selected.grace) _span(canvas, selected, anchor);
+      for (final st in scene.staves) {
+        _notes(canvas, st);
+        _ties(canvas, st);
+      }
+      if (selected != null && anchor != null && !selected.grace) _handle(canvas, selected, anchor);
+      if (layered) canvas.restore();
     }
+    // Drag feedback and the playhead stay clear at any strength.
     if (selected != null && anchor != null) {
-      final st = scene.staffOf(selection!.staff)!;
-      if (!selected.grace) _handle(canvas, selected, anchor);
-      if (ghostStep != null) _ghost(canvas, st, anchor.dx, ghostStep!);
+      if (ghostStep != null) _ghost(canvas, scene.staffOf(selection!.staff)!, anchor.dx, ghostStep!);
       if (stretch != null) _floating(canvas, anchor, 56, durationName(_value(stretch!), rest: selected.rest));
     }
     final at = playhead;

@@ -118,6 +118,7 @@ double? _beat(Object? v) {
 class ScoreSheet extends StatefulWidget {
   const ScoreSheet({super.key, required this.session, this.onEditBar, this.showNotes = true,
     this.editMode = false, this.editMeasure, this.editSelection, this.includePiano = false, this.dimOriginalInEdit = true,
+    this.overlayOpacity = 1.0, this.peeking = false,
     this.popover, this.onSelectEditMeasure, this.onSelectNote, this.onClearSelection, this.onDropPitch, this.onDropDuration,
     this.onAddNoteAt, this.onPreviewPitch});
   final PracticeSession session;
@@ -133,6 +134,10 @@ class ScoreSheet extends StatefulWidget {
   /// The tools of the chosen note, floated beside it.
   final Widget? popover;
   final bool dimOriginalInEdit;
+  final double overlayOpacity;
+  /// The original is being looked at: everything over it gives way for now.
+  final bool peeking;
+  double get effectiveOpacity => peeking ? 0.0 : overlayOpacity.clamp(0.0, 1.0);
   /// A tap on another bar while editing.
   final ValueChanged<int>? onSelectEditMeasure;
   final void Function(int staff, int event, int pitch)? onSelectNote;
@@ -549,6 +554,7 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
       final loopBars = session.loop && session.plan != null
         ? {for (var i = session.loopFrom; i <= session.loopTo && i < session.plan!.order.length; i++) session.plan!.order[i]}
         : const <int>{};
+      final opacity = widget.effectiveOpacity;
       return Stack(children: [
         Positioned.fill(child: InteractiveViewer(
           transformationController: _transform,
@@ -570,9 +576,10 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
                   image: _images[p], error: _errors[p], cacheWidth: (size.width * MediaQuery.devicePixelRatioOf(context)).round(),
                   boxes: boxes[p] ?? const [], current: current,
                   marks: widget.showNotes && !editing ? _marksFor(p) : const [], fraction: session.barFraction,
-                  showPlayhead: session.prepared, loopBars: loopBars, editing: editing,
+                  showPlayhead: session.prepared, loopBars: loopBars, editing: editing, opacity: opacity,
                   overlay: scene == null || scene.view.page != p ? null : DirectEditOverlay(score: session.score!, scene: scene,
                     selection: widget.editSelection, transform: _transform, dim: widget.dimOriginalInEdit,
+                    overlayOpacity: opacity,
                     playhead: session.prepared && current == widget.editMeasure ? session.barFraction : null,
                     onSelectNote: widget.onSelectNote, onDropPitch: widget.onDropPitch, onDropDuration: widget.onDropDuration,
                     onPreviewPitch: widget.onPreviewPitch,
@@ -595,7 +602,7 @@ class _ScoreSheetState extends State<ScoreSheet> with SingleTickerProviderStateM
           style: FilledButton.styleFrom(minimumSize: const Size(44, 40), shape: const StadiumBorder()),
           onPressed: () { setState(() => _detached = false); _follow(force: true); },
           icon: const Icon(Icons.my_location_rounded, size: 18), label: const Text('再生位置に戻る')))),
-        if (editing && widget.popover != null && scene != null && !_dragging && !_interacting)
+        if (editing && widget.popover != null && opacity >= 0.05 && scene != null && !_dragging && !_interacting)
           Positioned.fill(child: AnimatedBuilder(animation: _transform, child: widget.popover, builder: (context, child) {
             final at = _selectedInView(scene);
             return at == null ? const SizedBox.shrink()
@@ -638,7 +645,7 @@ class _Page extends StatelessWidget {
   const _Page({required this.image, required this.error, required this.cacheWidth, required this.boxes, required this.marks,
     required this.current, required this.fraction, required this.showPlayhead, required this.loopBars,
     required this.onRetry, required this.onTap, required this.onLongPress, required this.canLongPress,
-    this.editing = false, this.overlay});
+    this.editing = false, this.opacity = 1.0, this.overlay});
   final Uint8List? image;
   final String? error;
   final int cacheWidth;
@@ -654,6 +661,8 @@ class _Page extends StatelessWidget {
   final bool Function(Offset local, Size size) canLongPress;
   /// The bar highlight and playhead give way to the editor's own drawing.
   final bool editing;
+  /// Strength of the recognized heads; the sounding ones stay clear.
+  final double opacity;
   final Widget? overlay;
 
   @override
@@ -682,8 +691,10 @@ class _Page extends StatelessWidget {
           ]))
           else const Center(child: SizedBox(width: 28, height: 28, child: CircularProgressIndicator(strokeWidth: 2.5))),
           // The original a little lighter, so the drawn notes read against it.
-          if (image != null && marks.isNotEmpty) const IgnorePointer(child: ColoredBox(color: Color(0x59FFFFFF))),
-          if (image != null && marks.isNotEmpty) IgnorePointer(child: RepaintBoundary(child: CustomPaint(painter: _NotePainter(marks)))),
+          if (image != null && marks.isNotEmpty && opacity > 0.001) ...[
+            IgnorePointer(child: ColoredBox(color: Colors.white.withValues(alpha: 0.35 * opacity))),
+            IgnorePointer(child: Opacity(opacity: opacity, child: RepaintBoundary(child: CustomPaint(painter: _NotePainter(marks))))),
+          ],
           if (!editing) IgnorePointer(child: CustomPaint(painter: _BarPainter(boxes: boxes, current: current, fraction: fraction,
             showPlayhead: showPlayhead, loopBars: loopBars, attention: c.attention,
             markFill: c.markFill, markLine: c.markLine, playhead: c.playhead))),

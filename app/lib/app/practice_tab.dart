@@ -5,6 +5,7 @@ import '../omr_symbols.dart';
 import '../repeat_editor.dart';
 import '../score.dart';
 import '../staff_math.dart';
+import 'app_settings.dart';
 import 'export_sheet.dart';
 import 'bar_editor.dart';
 import 'bar_model.dart';
@@ -37,6 +38,7 @@ class _PracticeTabState extends State<PracticeTab> {
   int _pitch = 0;
   bool _editPiano = false, _dimOriginal = true, _soloBarPreview = false;
   ScoreDocument? _editScore;
+  bool _opacityOpen = false, _peekingOriginal = false;
 
   @override
   void dispose() { _mixerOpen.dispose(); super.dispose(); }
@@ -61,11 +63,12 @@ class _PracticeTabState extends State<PracticeTab> {
     _mixerOpen.value = false;
     setState(() {
       _editing = true; _editMeasure = m; _noteId = null; _editPiano = false; _editScore = score;
+      _opacityOpen = false; _peekingOriginal = false;
     });
   }
 
   void _closeEditor(PracticeSession s) {
-    setState(() { _editing = false; _noteId = null; });
+    setState(() { _editing = false; _noteId = null; _opacityOpen = false; _peekingOriginal = false; });
     unawaited(s.stopPreview().then((_) async {
       // Practice goes on from the bar that was just fixed.
       if (!s.loop && s.hasScore) await s.seekToMeasure(_editMeasure);
@@ -176,6 +179,12 @@ class _PracticeTabState extends State<PracticeTab> {
     });
   }
 
+  void _peek(bool on) {
+    if (_peekingOriginal == on) return;
+    if (on) HapticFeedback.selectionClick();
+    setState(() => _peekingOriginal = on);
+  }
+
   void _playBar(PracticeSession s) {
     if (s.previewMeasure != null) { unawaited(s.stopPreview()); return; }
     final score = s.score!;
@@ -284,6 +293,7 @@ class _PracticeTabState extends State<PracticeTab> {
           onEditBar: (m) => _openEditor(s, m), showNotes: scope.settings.showRecognized,
           editMode: editing, editMeasure: editing ? _editMeasure : null, editSelection: sel,
           includePiano: _editPiano, dimOriginalInEdit: _dimOriginal,
+          overlayOpacity: scope.settings.overlayOpacity, peeking: editing && _peekingOriginal,
           popover: sel == null ? null : DirectNotePopover(session: s, measure: _editMeasure, selection: sel,
             onSelectPitch: (p) => setState(() => _pitch = p),
             onEdit: (change, {sounding, preview = false}) => _apply(s, change, sounding: sounding, preview: preview)),
@@ -298,7 +308,7 @@ class _PracticeTabState extends State<PracticeTab> {
         return PopScope(canPop: !editing || !TickerMode.valuesOf(context).enabled,
           onPopInvokedWithResult: (didPop, _) { if (!didPop) _closeEditor(s); },
           child: Scaffold(
-            appBar: editing ? _editBar(context, s, constraints.maxWidth < 600) : _PracticeAppBar(session: s,
+            appBar: editing ? _editBar(context, s, constraints.maxWidth) : _PracticeAppBar(session: s,
               showMusicXml: constraints.maxWidth >= 720, onEdit: () => _openEditor(s, s.currentMeasure),
               onExport: () => _export(s), onExportMusicXml: () => _exportMusicXml(s), onImportMusicXml: () => _importMusicXml(s)),
             // The sheet keeps its place in the tree, so switching modes keeps its pages and zoom.
@@ -309,7 +319,14 @@ class _PracticeTabState extends State<PracticeTab> {
                 open: _mixerOpen, docked: wide, width: wide ? 380 : 340, edgeEnabled: !editing,
                 title: 'ミキサー', edgeLabel: 'ミキサーを開く',
                 panel: MixerPanel(session: s, padding: const EdgeInsets.only(top: 4)),
-                child: sheet,
+                // Always a stack, so the sheet keeps its state as the pills come and go.
+                child: Stack(fit: StackFit.expand, children: [
+                  sheet,
+                  if (editing && s.sourceHash != null && (_opacityOpen || _peekingOriginal))
+                    Positioned(left: 8, right: 8, bottom: 8, child: Center(child: _peekingOriginal
+                      ? const IgnorePointer(child: _PeekPill())
+                      : _OpacityPill(settings: scope.settings, onClose: () => setState(() => _opacityOpen = false)))),
+                ]),
               )),
               if (editing) DirectEditorDock(key: const ValueKey('edit-dock'), session: s, measure: _editMeasure, selection: sel,
                 soloBar: _soloBarPreview,
@@ -326,7 +343,11 @@ class _PracticeTabState extends State<PracticeTab> {
     });
   }
 
-  PreferredSizeWidget _editBar(BuildContext context, PracticeSession s, bool narrow) {
+  PreferredSizeWidget _editBar(BuildContext context, PracticeSession s, double width) {
+    final narrow = width < 600;
+    // Five buttons and the bar number on a small phone.
+    final density = width < 380 ? VisualDensity.compact : null;
+    final opacity = OtotoriScope.of(context).settings.overlayOpacity;
     final c = OtotoriColors.of(context);
     final text = Theme.of(context).textTheme;
     final score = s.score!;
@@ -337,13 +358,24 @@ class _PracticeTabState extends State<PracticeTab> {
     final canAddPiano = hasVocalStaff(score) &&
       Iterable<int>.generate(score.staves.length).any((i) => isPianoStaff(score, i));
     final nav = Row(mainAxisSize: narrow ? MainAxisSize.max : MainAxisSize.min, children: [
-      IconButton(tooltip: '前の小節', onPressed: m > 0 ? () => _goBar(s, m - 1) : null, icon: const Icon(Icons.chevron_left_rounded)),
+      IconButton(visualDensity: density, tooltip: '前の小節', onPressed: m > 0 ? () => _goBar(s, m - 1) : null, icon: const Icon(Icons.chevron_left_rounded)),
       Flexible(fit: narrow ? FlexFit.tight : FlexFit.loose, child: Column(mainAxisSize: MainAxisSize.min, children: [
-        Text('$number小節', maxLines: 1, style: text.titleMedium),
-        if (suspects > 0) Text('見つからない音 $suspects', maxLines: 1, style: text.labelSmall!.copyWith(color: c.attention)),
+        Text('$number小節', maxLines: 1, overflow: TextOverflow.ellipsis, style: text.titleMedium),
+        if (suspects > 0) Text('見つからない音 $suspects', maxLines: 1, overflow: TextOverflow.ellipsis, style: text.labelSmall!.copyWith(color: c.attention)),
       ])),
-      IconButton(tooltip: '次の小節', onPressed: m + 1 < count ? () => _goBar(s, m + 1) : null, icon: const Icon(Icons.chevron_right_rounded)),
-      IconButton(tooltip: '次の要確認', onPressed: () => _nextSuspect(s), icon: const Icon(Icons.skip_next_rounded)),
+      IconButton(visualDensity: density, tooltip: '次の小節', onPressed: m + 1 < count ? () => _goBar(s, m + 1) : null, icon: const Icon(Icons.chevron_right_rounded)),
+      IconButton(visualDensity: density, tooltip: '次の要確認', onPressed: () => _nextSuspect(s), icon: const Icon(Icons.skip_next_rounded)),
+      // A long press peeks, so the tooltip shows on hover only.
+      if (s.sourceHash != null) Tooltip(message: '濃さを調整（長押しで原譜）', triggerMode: TooltipTriggerMode.manual,
+        child: Listener(
+          onPointerUp: (_) => _peek(false),
+          onPointerCancel: (_) => _peek(false),
+          child: GestureDetector(
+            onLongPressStart: (_) => _peek(true),
+            child: IconButton(key: const ValueKey('overlay-opacity'), visualDensity: density,
+              color: _opacityOpen || opacity < 0.99 ? c.tint : null,
+              onPressed: () => setState(() => _opacityOpen = !_opacityOpen),
+              icon: const Icon(Icons.opacity_rounded))))),
     ]);
     final playing = s.previewMeasure != null;
     return AppBar(
@@ -389,6 +421,43 @@ class _PracticeTabState extends State<PracticeTab> {
         ),
         const SizedBox(width: 4),
       ],
+    );
+  }
+}
+
+class _OpacityPill extends StatelessWidget {
+  const _OpacityPill({required this.settings, required this.onClose});
+  final AppSettings settings;
+  final VoidCallback onClose;
+  @override
+  Widget build(BuildContext context) {
+    final c = OtotoriColors.of(context);
+    return Material(key: const ValueKey('overlay-opacity-pill'), color: c.surfaceRaised, elevation: 3,
+      shape: StadiumBorder(side: BorderSide(color: c.separator)),
+      child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 360), child: SizedBox(height: 44, child: Row(children: [
+        const SizedBox(width: 14),
+        Icon(Icons.opacity_rounded, size: 18, color: c.tint),
+        Expanded(child: Slider(value: settings.overlayOpacity,
+          semanticFormatterCallback: (v) => '${(v * 100).round()}%',
+          onChanged: (v) => settings.setOverlayOpacity(v, save: false),
+          onChangeEnd: (v) => settings.setOverlayOpacity(v))),
+        SizedBox(width: 40, child: Text('${(settings.overlayOpacity * 100).round()}%', textAlign: TextAlign.end,
+          maxLines: 1, style: Theme.of(context).textTheme.labelMedium)),
+        IconButton(tooltip: '閉じる', iconSize: 18, onPressed: onClose, icon: const Icon(Icons.close_rounded)),
+      ]))));
+  }
+}
+
+class _PeekPill extends StatelessWidget {
+  const _PeekPill();
+  @override
+  Widget build(BuildContext context) {
+    final c = OtotoriColors.of(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(color: c.surfaceRaised.withValues(alpha: 0.92), borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: c.separator)),
+      child: Text('原譜を表示中', style: Theme.of(context).textTheme.labelMedium),
     );
   }
 }

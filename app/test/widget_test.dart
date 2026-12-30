@@ -40,10 +40,12 @@ void main() {
     await tester.scrollUntilVisible(find.text('認識モデル'), 200, scrollable: find.byType(Scrollable).last);
     expect(find.textContaining('ZIP'), findsNothing);
     await tester.scrollUntilVisible(find.text('くっきり'), -200, scrollable: find.byType(Scrollable).last);
+    await tester.ensureVisible(find.text('くっきり'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('くっきり'));
     await tester.pumpAndSettle();
     expect(Theme.of(tester.element(find.text('カラー'))).colorScheme.primary, const Color(0xFF0040DD));
-    expect(jsonDecode(saved!), {'palette': 'contrast', 'themeMode': 'light', 'showRecognized': true});
+    expect(jsonDecode(saved!), {'palette': 'contrast', 'themeMode': 'light', 'showRecognized': true, 'overlayOpacity': 1.0});
     await tester.ensureVisible(find.text('ダーク'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('ダーク'));
