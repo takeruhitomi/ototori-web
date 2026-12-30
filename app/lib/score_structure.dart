@@ -309,6 +309,23 @@ Score assembleUnits(List<Unit?> units, [EnsembleLayout? layoutHint]) {
     final split = splits[idx];
     if (split == null) continue;
     final label = labels[idx];
+    // A piece with a piano where this system's brace was missed and the G+F
+    // rule did not apply (usually a left hand in, or read as, treble clef):
+    // the two staves at the bottom are that piano, not voices or added parts.
+    // Decided before the voice window, whose clef match cannot tell a treble
+    // piano from treble voices. Only two bass clefs at the bottom can be the
+    // basses of a choir with staves added above it; there the window decides.
+    if (hasPiano && split.piano.isEmpty && split.voices.length >= nVoices + 2) {
+      final at = split.voices.length - 2;
+      final rh = split.voices[at], lh = split.voices[at + 1];
+      final basses = _baseClef(staffClef(rh)) == 'F' && _baseClef(staffClef(lh)) == 'F';
+      if (!basses || _selectVoiceWindow(split.voices, nVoices, refClefs) == 0) {
+        rh.role = pianoRh; lh.role = pianoLh;
+        split.piano = [rh, lh];
+        split.voices = split.voices.sublist(0, at);
+        scoreWarnings.add('$label: ブレースが見つからないため、合唱の下の2段をピアノとしました');
+      }
+    }
     if (threeStaffPiano && split.piano.isNotEmpty && split.voices.length == nVoices + 1) {
       final extra = split.voices.last;
       final base = _baseClef(staffClef(extra));
@@ -321,17 +338,6 @@ Score assembleUnits(List<Unit?> units, [EnsembleLayout? layoutHint]) {
     final pianoOnly = split.piano.isNotEmpty && split.voices.isEmpty && nVoices > 0;
     if (split.voices.length <= nVoices || pianoOnly) continue;
     final first = _selectVoiceWindow(split.voices, nVoices, refClefs);
-    // A piece with a piano where this system's brace was missed and the
-    // left hand is in treble clef (so the G+F rule did not apply): the two
-    // staves below the choir are that piano, not added parts.
-    if (hasPiano && split.piano.isEmpty && first == 0 && split.voices.length == nVoices + 2) {
-      final rh = split.voices[nVoices], lh = split.voices[nVoices + 1];
-      rh.role = pianoRh; lh.role = pianoLh;
-      split.piano = [rh, lh];
-      split.voices = split.voices.sublist(0, nVoices);
-      scoreWarnings.add('$label: ブレースが見つからないため、合唱の下の2段をピアノとしました');
-      continue;
-    }
     final extras = <String, Staff>{};
     var dropped = 0;
     for (var k = 0; k < split.voices.length; k++) {

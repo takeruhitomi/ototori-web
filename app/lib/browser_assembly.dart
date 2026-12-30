@@ -240,6 +240,7 @@ BrowserAssemblyResult assembleLikeBrowser(List<RecognizedPageSymbols> pages, {En
   final units = <Unit?>[];
   final warnings = <String>[];
   final layoutPages = <Map<String, dynamic>>[];
+  final multiStaff = pages.any((p) => p.systems?.any((s) => s.staves.length > 1) ?? false);
   for (var p = 0; p < pages.length; p++) {
     final page = pages[p];
     final pageNumber = page.pageNumber ?? p + 1;
@@ -281,8 +282,11 @@ BrowserAssemblyResult assembleLikeBrowser(List<RecognizedPageSymbols> pages, {En
       }
       // An empty ruled staff (staff paper, unused staves at a page end) is
       // read as a clef and a single whole-bar rest. A system holding nothing
-      // else is not music and must not vote on the ensemble.
-      final empty = converted.every((s) => s.measures.length <= 1 &&
+      // else is not music and must not vote on the ensemble. A lone one can be
+      // read as a multi-bar rest; next to systems of several staves those bars
+      // are not music either.
+      final lone = multiStaff && members.length == 1;
+      final empty = converted.every((s) => (lone || s.measures.length <= 1) &&
           s.measures.every((m) => m.events.every((e) => e.pitches.isEmpty)));
       if (empty) {
         warnings.add('$pageNumberページ${k + 1}段目: 音符のない五線のため対象外としました。');

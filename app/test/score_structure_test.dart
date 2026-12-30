@@ -92,6 +92,71 @@ void main() {
     expect(braced.meta['piano'], isTrue);
   });
 
+  group('a system whose piano brace was missed', () {
+    // Pitches tell the staves apart: the choir reads C5 A4 E4 C4, the piano
+    // G5 over D4, and a solo above the choir B5.
+    const choir = ['C5', 'A4', 'E4', 'C4'];
+    List<Staff> system(List<(String, String)> staves) =>
+        [for (final (i, (clef, pitch)) in staves.indexed) staff('clef_$clef', pitch, id: 'S${i + 1}')];
+    // First system: brace found. Second: [staves] without one.
+    Score assemble(List<String> clefs, List<(String, String)> staves) => assembleUnits([
+      Unit(system([for (var i = 0; i < 4; i++) (clefs[i], choir[i]), ('G2', 'G5'), ('F4', 'C3')]),
+        page: 1, system: 0, pianoPair: (4, 5), imageLayout: true),
+      Unit(system(staves), page: 1, system: 1, imageLayout: true),
+    ]);
+    List<int> second(Score score) => [for (final s in score.staves) s.measures[2].events.first.pitches.firstOrNull ?? 0];
+    const allTreble = ['G2', 'G2', 'G2', 'G2'];
+
+    test('all treble clefs: the bottom two staves are the piano, not the lower voices', () {
+      final score = assemble(allTreble, [for (final p in choir) ('G2', p), ('G2', 'G5'), ('G2', 'D4')]);
+      expect(score.staves, hasLength(6));
+      expect(score.staves.any((s) => s.added), isFalse);
+      expect(score.staves.skip(4).map((s) => s.role), [pianoRh, pianoLh]);
+      expect(second(score), [72, 69, 64, 60, 79, 62]);
+      expect(score.warnings.any((w) => w.contains('ピアノの段が見つからない')), isFalse);
+    });
+
+    test('misread choir clefs do not pull the voices down to the piano', () {
+      final score = assemble(allTreble, [('C1', 'C5'), ('F4', 'A3'), ('C3', 'E4'), ('G2', 'C4'), ('G2', 'G5'), ('G2', 'D4')]);
+      expect(score.staves, hasLength(6));
+      expect(score.staves.any((s) => s.added), isFalse);
+      expect(second(score).skip(3), [60, 79, 62]);
+    });
+
+    test('a solo above the choir stays an added part and the piano stays below', () {
+      final score = assemble(allTreble, [('G2', 'B5'), for (final p in choir) ('G2', p), ('G2', 'G5'), ('G2', 'D4')]);
+      expect(score.staves.map((s) => s.added), [true, ...List.filled(6, false)]);
+      expect(second(score), [83, 72, 69, 64, 60, 79, 62]);
+      expect(score.staves.skip(5).map((s) => s.name), ['Piano RH', 'Piano LH']);
+    });
+
+    test('two bass clefs under two added staves are the basses, not a piano', () {
+      final score = assemble(['G2', 'G2', 'F4', 'F4'],
+        [('G2', 'B5'), ('G2', 'G5'), ('G2', 'C5'), ('G2', 'A4'), ('F4', 'F3'), ('F4', 'C3')]);
+      expect(score.staves.where((s) => s.added), hasLength(2));
+      expect(second(score), [83, 79, 72, 69, 53, 48, 0, 0]);
+    });
+
+    test('two treble staves alone stay voices', () {
+      final score = assemble(allTreble, [('G2', 'C5'), ('G2', 'A4')]);
+      expect(second(score), [72, 69, 0, 0, 0, 0]);
+    });
+  });
+
+  test('a braced piano under a solo and the choir leaves the solo on top', () {
+    final solo = [staff('clef_G2', 'B5', id: 'S1'), staff('clef_G2', 'C5', id: 'S2'), staff('clef_G2', 'A4', id: 'S3'),
+      staff('clef_G2', 'E4', id: 'S4'), staff('clef_F4', 'C3', id: 'S5'), staff('clef_G2', 'G5', id: 'S6'), staff('clef_F4', 'F2', id: 'S7')];
+    final satb = [staff('clef_G2', 'C5', id: 'S1'), staff('clef_G2', 'A4', id: 'S2'), staff('clef_G2', 'E4', id: 'S3'),
+      staff('clef_F4', 'C3', id: 'S4'), staff('clef_G2', 'G5', id: 'S5'), staff('clef_F4', 'F2', id: 'S6')];
+    final score = assembleUnits([
+      Unit(satb, page: 1, system: 0, pianoPair: (4, 5), imageLayout: true),
+      Unit([for (final s in satb) Staff.fromJson(s.toJson())], page: 1, system: 1, pianoPair: (4, 5), imageLayout: true),
+      Unit(solo, page: 2, system: 0, pianoPair: (5, 6), imageLayout: true),
+    ]);
+    expect(score.staves.map((s) => s.added), [true, ...List.filled(6, false)]);
+    expect([for (final s in score.staves) s.measures.last.events.first.pitches.single], [83, 72, 69, 64, 48, 79, 41]);
+  });
+
   test('a multi-bar rest becomes one whole-bar rest per bar', () {
     final tokens = [s('clef_G2'), OmrSymbol(rhythm: 'timeSignature/4', pitch: '.', lift: '.', position: '.', articulation: '.', slur: '.'),
       s('rest_10m', '_'), bar, for (var i = 0; i < 3; i++) s('note_4', 'C5'), s('rest_4', '_'), bar];
@@ -106,8 +171,9 @@ void main() {
       crop: [0, top.toInt() - 40, 1920, top.toInt() + 80], lines: [for (var i = 0; i < 5; i++) top + i * 10], left: 100, right: 1800);
     final music = [for (final st in [('clef_G2', 'C5'), ('clef_G2', 'A4'), ('clef_F4', 'F3'), ('clef_F4', 'C3')]) staffTokens(st.$1, st.$2)];
     final blank = [s('clef_G2'), s('rest_1', '_'), bar];
+    final longBlank = [s('clef_F4'), s('rest_10m', '_'), bar, s('rest_1', '_'), bar]; // the same, read as a long rest
     final page = RecognizedPageSymbols(staves: [
-      rs(100, blank), for (var i = 0; i < 4; i++) rs(300.0 + i * 90, music[i]), rs(900, blank),
+      rs(100, blank), for (var i = 0; i < 4; i++) rs(300.0 + i * 90, music[i]), rs(900, longBlank),
     ], warnings: const [], width: 1920, height: 2700, pageNumber: 1, systems: const [
       SystemLayout([0]), SystemLayout([1, 2, 3, 4]), SystemLayout([5]),
     ]);
